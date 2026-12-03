@@ -29,6 +29,7 @@ from agentgateway_extproc.lib.image_inspection import (
 )
 from agentgateway_extproc.lib.json_limits import strict_json_loads
 from agentgateway_extproc.lib.local_attachments import LocalAttachments
+from agentgateway_extproc.lib.native_admission import SELF_HOSTED_API_PREFIX
 from agentgateway_extproc.models.engine import EngineAttachmentPart
 
 _STATUSES = {"pending", "started", "success", "partial_success", "failure", "skipped"}
@@ -325,10 +326,13 @@ class DoclingClient:
         abandoned: threading.Event,
     ) -> object:
         terminal = False
+        gateway = self.settings.mode == "gateway"
+        poll_path = "/document/status" if gateway else "/v1/status/poll"
+        result_path = "/document/result" if gateway else "/v1/result"
         try:
             value = await self._http(
                 "POST",
-                "/v1/convert/file/async",
+                "/document/file/async" if gateway else "/v1/convert/file/async",
                 limit=65_536,
                 upload=upload,
             )
@@ -336,7 +340,7 @@ class DoclingClient:
             while status in _ACTIVE:
                 # The native job is not cancelled by an HTTP/caller timeout.
                 await asyncio.sleep(0.1)
-                value = await self._http("GET", f"/v1/status/poll/{task_id}?wait=2", limit=65_536)
+                value = await self._http("GET", f"{poll_path}/{task_id}?wait=2", limit=65_536)
                 _, status = _task_status(value, task_id)
             terminal = True
         finally:
@@ -352,7 +356,7 @@ class DoclingClient:
         if abandoned.is_set():
             return None
         value = await self._http(
-            "GET", f"/v1/result/{task_id}", limit=self.settings.max_response_bytes
+            "GET", f"{result_path}/{task_id}", limit=self.settings.max_response_bytes
         )
         if (
             not isinstance(value, dict)
@@ -399,9 +403,14 @@ class DoclingClient:
         upload: Upload | None = None,
     ) -> object:
         client = self._client
-        key = self.settings.api_key
-        if client is None or key is None:
+        gateway = self.settings.mode == "gateway"
+        key = self.settings.gateway_api_key if gateway else self.settings.api_key
+        origin = self.settings.gateway_base_url if gateway else self.settings.base_url
+        if client is None or key is None or origin is None:
             raise DocumentError(reason="extraction_unavailable", diagnostic="transport_unavailable")
+        credential = key.get_secret_value()
+        auth = {"Authorization": f"Bearer {credential}"} if gateway else {"X-Api-Key": credential}
+        route = SELF_HOSTED_API_PREFIX + path if gateway else path
         files = None
         options = None
         if upload is not None:
@@ -415,9 +424,9 @@ class DoclingClient:
                 asyncio.timeout(30),
                 client.stream(
                     method,
-                    self.settings.base_url.rstrip("/") + path,
+                    origin.rstrip("/") + route,
                     headers={
-                        "X-Api-Key": key.get_secret_value(),
+                        **auth,
                         "Accept-Encoding": "identity",
                         "Accept-Docling-Document-Version": "1.10.0",
                     },

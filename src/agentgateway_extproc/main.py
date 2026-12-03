@@ -88,10 +88,22 @@ def create_grpc_server(
     preferences: NoticePreferencesClient | None = None,
 ) -> grpc.aio.Server:
     """Create the extProc server with an explicit finite receive-message limit."""
+    options = [("grpc.max_receive_message_length", settings.grpc_max_receive_message_bytes)]
+    if settings.native.enabled:
+        options.append(
+            (
+                "grpc.max_send_message_length",
+                max(
+                    settings.grpc_max_receive_message_bytes,
+                    settings.max_response_bytes + 65_536,
+                    settings.max_transformed_request_bytes + 65_536,
+                ),
+            )
+        )
     server = cast(
         grpc.aio.Server,
         grpc.aio.server(
-            options=[("grpc.max_receive_message_length", settings.grpc_max_receive_message_bytes)],
+            options=options,
             # Reserve transport headroom so application admission can return a
             # retryable HTTP response rather than a bare gRPC RESOURCE_EXHAUSTED.
             maximum_concurrent_rpcs=2 * settings.grpc_maximum_concurrent_rpcs,

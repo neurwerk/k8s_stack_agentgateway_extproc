@@ -255,10 +255,14 @@ def _upload(extension="txt", case="ok"):  # noqa: C901
 )
 async def test_document_dispatch(engine_reply, api, pii, extension, case, status):  # noqa: C901
     policy = {**MODEL_POLICY, "models": {"test": pii}, "attachment_modes": {"test": "extract"}}
+    gateway = pii and api == "chat" and extension == "txt" and case == "ok"
     settings = Settings(
         docling=DoclingSettings(
             enabled=True,
-            api_key="test-only",
+            mode="gateway" if gateway else "direct",
+            api_key=None if gateway else "test-only",
+            gateway_base_url="https://gateway.test" if gateway else None,
+            gateway_api_key="platform-test-only" if gateway else None,
             base_url="https://docling.test",
             file_bytes=2 if case == "file-limit" else 20 * 1_048_576,
             total_bytes=10 if case == "total-limit" else 40 * 1_048_576,
@@ -290,7 +294,7 @@ async def test_document_dispatch(engine_reply, api, pii, extension, case, status
         {"role": "assistant", "content": [parts[0]]},
         {"role": "user", "content": [parts[1]]},
     ]
-    if api == "chat":
+    if api == "chat" and not gateway:
         messages[0].update(reasoning_content="opaque", reasoning_signature="signature")
     original = {"model": "test", field: messages, "stream": True, "temperature": 0.2}
     if api == "chat":
@@ -325,12 +329,24 @@ async def test_document_dispatch(engine_reply, api, pii, extension, case, status
         wire = wire.replace(json.dumps(second["file_data"]).encode(), value)
         if case.endswith("unterminated"):
             wire = b'{"file_data":"' + b'\\"' * 4096
-    native_calls, engine_calls = [], []
+    native_calls, engine_calls, gateway_calls = [], [], []
 
     def native(request):
-        native_calls.append(request.url.path)
-        assert request.headers["x-api-key"] == "test-only"
-        assert "authorization" not in request.headers
+        path = request.url.path
+        if gateway:
+            assert request.url.host == "gateway.test"
+            assert request.headers["authorization"] == "Bearer platform-test-only"
+            assert "x-api-key" not in request.headers
+            gateway_calls.append((request.method, request.url.raw_path))
+            path = {
+                "/self-hosted/api/v1/document/file/async": "/v1/convert/file/async",
+                "/self-hosted/api/v1/document/status/safe-job": "/v1/status/poll/safe-job",
+                "/self-hosted/api/v1/document/result/safe-job": "/v1/result/safe-job",
+            }[path]
+        else:
+            assert request.headers["x-api-key"] == "test-only"
+            assert "authorization" not in request.headers
+        native_calls.append(path)
         if request.method == "POST":
             form = BytesParser(policy=email_policy.default).parsebytes(
                 f"Content-Type: {request.headers['content-type']}\r\n\r\n".encode()
@@ -356,7 +372,7 @@ async def test_document_dispatch(engine_reply, api, pii, extension, case, status
             assert fields["do_ocr"].get_payload() == "true"
             assert fields["do_table_structure"].get_payload() == "true"
             assert "vlm_pipeline_preset" not in fields
-        if request.url.path.startswith("/v1/result/"):
+        if path.startswith("/v1/result/"):
             if case == "docling-json-nodes":
                 return httpx.Response(200, content=excessive_json)
             return httpx.Response(
@@ -476,8 +492,9 @@ async def test_document_dispatch(engine_reply, api, pii, extension, case, status
                 protected = pii and case not in {"pii-pass", "pii-reroute"}
                 assert (REVERSIBLE_TOKEN if protected else "Jane Doe") in text
             if api == "chat":
-                assert output_messages[0]["reasoning_content"] == "opaque"
-                assert output_messages[0]["reasoning_signature"] == "signature"
+                if not gateway:
+                    assert output_messages[0]["reasoning_content"] == "opaque"
+                    assert output_messages[0]["reasoning_signature"] == "signature"
                 assert forwarded["stream_options"] == {"include_usage": True}
             assert forwarded["temperature"] == 0.2 and forwarded["stream"] is True
             assert all(
@@ -493,6 +510,16 @@ async def test_document_dispatch(engine_reply, api, pii, extension, case, status
             )
             assert len(engine_calls) == int(pii)
             assert native_calls.count("/v1/convert/file/async") == 2
+            if gateway:
+                assert (
+                    gateway_calls
+                    == [
+                        ("POST", b"/self-hosted/api/v1/document/file/async"),
+                        ("GET", b"/self-hosted/api/v1/document/status/safe-job?wait=2"),
+                        ("GET", b"/self-hosted/api/v1/document/result/safe-job"),
+                    ]
+                    * 2
+                )
             if pii and extension == "txt" and case == "ok":
                 repeated = [reply async for reply in servicer.Process(requests(), object())]
                 assert repeated[-1].HasField("request_body")
