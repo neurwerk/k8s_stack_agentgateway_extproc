@@ -122,6 +122,38 @@ async def test_aio_server_receives_processing_message_above_four_mibibytes(
         )
         assert await busy.read() is grpc.aio.EOF
         await busy.done_writing()
+        metadata = (("x-request-id", "large-native-upload"),)
+        soft_limit = stub.Process(metadata=metadata, timeout=5)
+        native_headers = native_requests("/v1/convert/source", b"")
+        await soft_limit.write(await anext(native_headers))
+        await native_headers.aclose()
+        soft_denial = await soft_limit.read()
+        assert soft_denial.immediate_response.status.code == 503
+        assert NATIVE_PROOF not in soft_denial.dynamic_metadata.fields
+        assert [
+            item.header.value
+            for item in soft_denial.immediate_response.headers.set_headers
+            if item.header.key == "x-neurwerk-native-admission"
+        ] == ["not-forwarded"]
+        assert await soft_limit.read() is grpc.aio.EOF
+        await soft_limit.done_writing()
+        invalid = stub.Process(metadata=metadata, timeout=5)
+        invalid_headers = native_requests("/v1/convert/source", b"")
+        unauthorized = await anext(invalid_headers)
+        unauthorized.metadata_context.filter_metadata[NATIVE_ADMISSION].fields[
+            "permissions"
+        ].list_value.values[1].string_value = "model:wrong:invoke"
+        await invalid.write(unauthorized)
+        await invalid_headers.aclose()
+        invalid_denial = await invalid.read()
+        assert invalid_denial.immediate_response.status.code == 503
+        assert not [
+            item
+            for item in invalid_denial.immediate_response.headers.set_headers
+            if item.header.key == "x-neurwerk-native-admission"
+        ]
+        assert await invalid.read() is grpc.aio.EOF
+        await invalid.done_writing()
         first_active.cancel()
         second_active.cancel()
         await asyncio.gather(first_active.code(), second_active.code())
@@ -141,7 +173,6 @@ async def test_aio_server_receives_processing_message_above_four_mibibytes(
         token = base64.b64encode(b"x" * (20 * MEBIBYTE)).decode()
         source = {"kind": "file", "filename": "example.txt", "base64_string": token}
         payload = json.dumps({"sources": [source, source]}).encode()
-        metadata = (("x-request-id", "large-native-upload"),)
         document = [
             reply
             async for reply in stub.Process(

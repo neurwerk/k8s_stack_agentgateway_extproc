@@ -100,7 +100,7 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
         """Process one Envoy bidirectional stream."""
         correlation_id = _initial_request_id(context)
         if self._active >= self._settings.grpc_maximum_concurrent_rpcs:
-            yield _overloaded(correlation_id, debug=self._settings.error_log_level == "debug")
+            yield await self._soft_overload(request_iterator, correlation_id)
             return
         self._active += 1
         try:
@@ -118,6 +118,31 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
                     yield response
         finally:
             self._active -= 1
+
+    async def _soft_overload(
+        self,
+        requests: AsyncIterator[ext_proc_pb2.ProcessingRequest],
+        correlation_id: str | None,
+    ) -> ext_proc_pb2.ProcessingResponse:
+        native_post = False
+        if self._settings.native.enabled and correlation_id is not None:
+            # The transport hard cap bounds these lookaheads. Never acknowledge
+            # headers or request upload bytes while at the application limit.
+            try:
+                async with asyncio.timeout(1):
+                    first = await anext(requests, None)
+                if first is not None and NATIVE_ADMISSION in first.metadata_context.filter_metadata:
+                    native = NativeRequest.from_headers(
+                        first, correlation_id, self._settings.native
+                    )
+                    native_post = bool(native.media_type)
+            except (TimeoutError, ValueError):
+                pass
+        return _overloaded(
+            correlation_id,
+            debug=self._settings.error_log_level == "debug",
+            native_not_forwarded=native_post,
+        )
 
     async def _process_native(
         self,
@@ -142,12 +167,7 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
                 yield headers
                 return
             if self._native_active:
-                refusal = _overloaded(correlation_id)
-                refusal.immediate_response.headers.set_headers.add(
-                    header={"key": NATIVE_ADMISSION_HEADER, "value": NATIVE_NOT_FORWARDED},
-                    append_action=2,
-                )
-                yield refusal
+                yield _overloaded(correlation_id, native_not_forwarded=True)
                 return
             self._native_active = acquired = True
             yield headers
@@ -417,7 +437,7 @@ def _log_committed_limit(handler: StreamHandler, phase: StreamPhase, exc: Except
 
 
 def _overloaded(
-    correlation_id: str | None = None, *, debug: bool = False
+    correlation_id: str | None = None, *, debug: bool = False, native_not_forwarded: bool = False
 ) -> ext_proc_pb2.ProcessingResponse:
     """Reject before forwarding any request or unprocessed response content."""
     errors_total.labels(type="overloaded").inc()
@@ -441,6 +461,10 @@ def _overloaded(
     response.immediate_response.headers.set_headers.add(
         header={"key": "retry-after", "value": "1"}, append_action=2
     )
+    if native_not_forwarded:
+        response.immediate_response.headers.set_headers.add(
+            header={"key": NATIVE_ADMISSION_HEADER, "value": NATIVE_NOT_FORWARDED}, append_action=2
+        )
     return response
 
 
