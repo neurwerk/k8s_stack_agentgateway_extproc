@@ -29,13 +29,41 @@ from agentgateway_extproc.lib.image_inspection import (
 )
 from agentgateway_extproc.lib.json_limits import strict_json_loads
 from agentgateway_extproc.lib.local_attachments import LocalAttachments
-from agentgateway_extproc.lib.native_admission import SELF_HOSTED_API_PREFIX
+from agentgateway_extproc.lib.native_admission import (
+    NATIVE_ADMISSION_HEADER,
+    NATIVE_NOT_FORWARDED,
+    SELF_HOSTED_API_PREFIX,
+)
 from agentgateway_extproc.models.engine import EngineAttachmentPart
 
 _STATUSES = {"pending", "started", "success", "partial_success", "failure", "skipped"}
 _ACTIVE = {"pending", "started"}
 _TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_GATEWAY_SUBMISSION_PATH = "/document/file/async"
 _logger = logging.getLogger(__name__)
+
+
+class _SubmissionNotForwardedError(DocumentError):
+    """The trusted gateway confirmed no conversion could have started."""
+
+
+def _http_rejection(response: httpx.Response, *, gateway_submission: bool) -> DocumentError:
+    # The gateway reserves this field and strips it from upstream responses.
+    if (
+        gateway_submission
+        and response.status_code == 503
+        and response.headers.get_list(NATIVE_ADMISSION_HEADER) == [NATIVE_NOT_FORWARDED]
+    ):
+        return _SubmissionNotForwardedError(
+            reason="extraction_unavailable",
+            diagnostic="gateway_submission_not_forwarded",
+            http_status=503,
+        )
+    return DocumentError(
+        reason="extraction_unavailable",
+        diagnostic="http_status_rejected",
+        http_status=response.status_code,
+    )
 
 
 class DoclingClient:
@@ -332,7 +360,7 @@ class DoclingClient:
         try:
             value = await self._http(
                 "POST",
-                "/document/file/async" if gateway else "/v1/convert/file/async",
+                _GATEWAY_SUBMISSION_PATH if gateway else "/v1/convert/file/async",
                 limit=65_536,
                 upload=upload,
             )
@@ -343,6 +371,9 @@ class DoclingClient:
                 value = await self._http("GET", f"{poll_path}/{task_id}?wait=2", limit=65_536)
                 _, status = _task_status(value, task_id)
             terminal = True
+        except _SubmissionNotForwardedError:
+            terminal = True
+            raise
         finally:
             if not terminal:
                 # A lost POST reply or status does not prove native capacity is free.
@@ -436,10 +467,11 @@ class DoclingClient:
                 ) as response,
             ):
                 if not response.is_success:
-                    raise DocumentError(
-                        reason="extraction_unavailable",
-                        diagnostic="http_status_rejected",
-                        http_status=response.status_code,
+                    raise _http_rejection(
+                        response,
+                        gateway_submission=gateway
+                        and method == "POST"
+                        and path == _GATEWAY_SUBMISSION_PATH,
                     )
                 if response.headers.get("content-encoding", "identity") != "identity":
                     raise DocumentError(diagnostic="http_encoding_rejected")

@@ -330,6 +330,7 @@ async def test_document_dispatch(engine_reply, api, pii, extension, case, status
         if case.endswith("unterminated"):
             wire = b'{"file_data":"' + b'\\"' * 4096
     native_calls, engine_calls, gateway_calls = [], [], []
+    submission_refusal = None
 
     def native(request):
         path = request.url.path
@@ -343,6 +344,8 @@ async def test_document_dispatch(engine_reply, api, pii, extension, case, status
                 "/self-hosted/api/v1/document/status/safe-job": "/v1/status/poll/safe-job",
                 "/self-hosted/api/v1/document/result/safe-job": "/v1/result/safe-job",
             }[path]
+            if request.method == "POST" and submission_refusal is not None:
+                return submission_refusal
         else:
             assert request.headers["x-api-key"] == "test-only"
             assert "authorization" not in request.headers
@@ -528,6 +531,41 @@ async def test_document_dispatch(engine_reply, api, pii, extension, case, status
                     engine_calls[0].headers["x-pii-session-key"]
                     != engine_calls[1].headers["x-pii-session-key"]
                 )
+            if gateway:
+                upload = [EngineAttachmentPart(type="file", file=first)]
+                submit = ("POST", b"/self-hosted/api/v1/document/file/async")
+                gateway_calls.clear()
+                submission_refusal = httpx.Response(
+                    503, headers={"x-neurwerk-native-admission": "not-forwarded"}
+                )
+                with pytest.raises(DocumentError) as rejected:
+                    await docling.convert(upload)
+                assert rejected.value.status == 503
+                assert gateway_calls == [submit]
+                assert not docling._poisoned
+                submission_refusal = None
+                assert "Jane Doe" in (await docling.convert(upload))[0]
+                assert gateway_calls[1:] == [
+                    submit,
+                    ("GET", b"/self-hosted/api/v1/document/status/safe-job?wait=2"),
+                    ("GET", b"/self-hosted/api/v1/document/result/safe-job"),
+                ]
+                for headers in (
+                    [],
+                    [("x-neurwerk-native-admission", "not-forwarded")] * 2,
+                ):
+                    gateway_calls.clear()
+                    submission_refusal = httpx.Response(503, headers=headers)
+                    ambiguous = DoclingClient(settings.docling, native_http)
+                    try:
+                        with pytest.raises(DocumentError) as rejected:
+                            await ambiguous.convert(upload)
+                        assert rejected.value.status == 503 and ambiguous._poisoned
+                        with pytest.raises(DocumentError):
+                            await ambiguous.convert(upload)
+                        assert gateway_calls == [submit]
+                    finally:
+                        await ambiguous.close()
         await docling.close()
 
 

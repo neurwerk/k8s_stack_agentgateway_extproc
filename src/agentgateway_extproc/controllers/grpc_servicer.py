@@ -22,6 +22,8 @@ from agentgateway_extproc.lib.docling import DoclingClient
 from agentgateway_extproc.lib.engine.client import EngineClient
 from agentgateway_extproc.lib.native_admission import (
     NATIVE_ADMISSION,
+    NATIVE_ADMISSION_HEADER,
+    NATIVE_NOT_FORWARDED,
     NATIVE_PROOF,
     NativeRequest,
     NativeRequestError,
@@ -140,7 +142,12 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
                 yield headers
                 return
             if self._native_active:
-                yield _overloaded(correlation_id)
+                refusal = _overloaded(correlation_id)
+                refusal.immediate_response.headers.set_headers.add(
+                    header={"key": NATIVE_ADMISSION_HEADER, "value": NATIVE_NOT_FORWARDED},
+                    append_action=2,
+                )
+                yield refusal
                 return
             self._native_active = acquired = True
             yield headers

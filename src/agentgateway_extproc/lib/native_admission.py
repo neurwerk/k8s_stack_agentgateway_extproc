@@ -24,6 +24,8 @@ from agentgateway_extproc.lib.json_limits import strict_json_loads
 
 NATIVE_ADMISSION = "neurwerk.native_admission"
 NATIVE_PROOF = "neurwerk.native_proof"
+NATIVE_ADMISSION_HEADER = "x-neurwerk-native-admission"
+NATIVE_NOT_FORWARDED = "not-forwarded"
 WHISPER_DESTINATION = "self-hosted/stt-general"
 DOCLING_DESTINATION = "self-hosted/docling-standard"
 SELF_HOSTED_API_PREFIX = "/self-hosted/api/v1"

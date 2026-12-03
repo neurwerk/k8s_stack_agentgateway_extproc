@@ -102,6 +102,10 @@ async def test_aio_server_receives_processing_message_above_four_mibibytes(
         # No ProcessingRequest is sent: stream-open metadata must suffice for app admission.
         overload = await asyncio.wait_for(busy.read(), timeout=5)
         assert overload.immediate_response.status.code == 503
+        assert all(
+            item.header.key != "x-neurwerk-native-admission"
+            for item in overload.immediate_response.headers.set_headers
+        )
         error = json.loads(overload.immediate_response.body)["error"]
         assert error["request_id"] == "overload-request"
         assert error["code"] == "capacity_unavailable"
@@ -200,6 +204,11 @@ async def test_aio_server_receives_processing_message_above_four_mibibytes(
         assert len(competing) == 1
         assert competing[0].immediate_response.status.code == 503
         assert NATIVE_PROOF not in competing[0].dynamic_metadata.fields
+        assert [
+            item.header.value
+            for item in competing[0].immediate_response.headers.set_headers
+            if item.header.key == "x-neurwerk-native-admission"
+        ] == ["not-forwarded"]
         upload.cancel()
         await upload.code()
     finally:
