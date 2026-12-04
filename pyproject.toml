@@ -4,17 +4,17 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agentgateway-extproc"
-version = "0.25.0"
+version = "0.25.1"
 description = "Envoy ext_proc adapter for the neurwerk PII engine"
 readme = "README.md"
 license = "MIT AND Apache-2.0"
 license-files = ["LICENSE", "LICENSES/Apache-2.0.txt", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "aiohttp==3.14.3",
     "neurwerk-request-segments",
     "fastapi>=0.115",
     "grpcio>=1.68",
-    "httpx>=0.27",
     "mcp-types==2.3.0",
     "prometheus-client>=0.21",
     "protobuf>=5.0",
@@ -27,11 +27,13 @@ dependencies = [
     "opencv-python-headless==4.13.0.92",
     "uvicorn[standard]>=0.30",
     "pypdfium2==5.6.0",
+    "python-multipart==0.0.32",
 ]
 
 [project.optional-dependencies]
 dev = [
     "grpcio-tools>=1.68",
+    "httpx>=0.27",
     "pillow-heif==1.5.0",
     "pytest>=8",
     "pytest-asyncio>=0.24",

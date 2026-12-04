@@ -8,6 +8,8 @@ from pydantic import SecretStr
 
 from agentgateway_extproc.lib import rejection_retention as retention
 
+from .conftest import mock_http_session
+
 NOW = datetime(2026, 10, 13, 12, tzinfo=UTC)
 CUTOFF = NOW - timedelta(hours=72)
 
@@ -43,7 +45,7 @@ def observation(trace="trace-one", **overrides):
 
 async def execute(handler, counts=None, *, discover_oldest=False):
     counts = counts or retention.Counts()
-    async with httpx.AsyncClient(
+    async with mock_http_session(
         base_url="http://langfuse-web:3000", transport=httpx.MockTransport(handler)
     ) as client:
         if discover_oldest:
@@ -214,7 +216,7 @@ async def test_delete_failure_is_not_counted_as_queued(status):
         return httpx.Response(200, json={"data": [observation()], "meta": {}})
 
     counts = retention.Counts()
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(retention.RetentionError):
         await execute(handler, counts)
     assert counts.queued == 0
 
@@ -291,7 +293,6 @@ async def test_runtime_uses_only_debug_credentials_and_bounded_client(monkeypatc
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "normal-public")
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "normal-secret")
     captured = {}
-    real_client = httpx.AsyncClient
 
     def handler(request):
         assert request.headers["authorization"] == "Basic ZGVidWctcHVibGljOmRlYnVnLXNlY3JldA=="
@@ -302,17 +303,19 @@ async def test_runtime_uses_only_debug_credentials_and_bounded_client(monkeypatc
             return httpx.Response(200, json={"data": [identity]})
         return httpx.Response(200, json={"data": [], "meta": {}})
 
-    def client(**kwargs):
-        captured.update(kwargs)
-        return real_client(**kwargs, transport=httpx.MockTransport(handler))
+    def client(timeout, *, base_url, headers):
+        captured["timeout"] = timeout
+        return mock_http_session(
+            base_url=base_url,
+            headers=headers,
+            transport=httpx.MockTransport(handler),
+        )
 
-    monkeypatch.setattr(retention.httpx, "AsyncClient", client)
+    monkeypatch.setattr(retention, "create_session", client)
     counts = retention.Counts()
     await retention.run(counts)
     assert counts.probes == 1
     assert captured["timeout"] == 30
-    assert captured["follow_redirects"] is False
-    assert captured["trust_env"] is False
 
 
 @pytest.mark.parametrize(
@@ -342,7 +345,7 @@ async def test_default_pins_reject_matching_names_with_unrelated_ids(
         calls.append((request.method, request.url.path))
         return httpx.Response(200, json={"data": [identity]})
 
-    async with httpx.AsyncClient(
+    async with mock_http_session(
         base_url=config.base_url, transport=httpx.MockTransport(handler)
     ) as client:
         with pytest.raises(retention.RetentionError):

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 
 import grpc
 import grpc.aio
 
-from agentgateway_extproc.config.settings import Settings
+from agentgateway_extproc.config.settings import MEBIBYTE, NativeSettings, Settings
 from agentgateway_extproc.gen import ext_proc_pb2_grpc
+from agentgateway_extproc.lib.native_admission import NATIVE_ADMISSION, NATIVE_PROOF
 from agentgateway_extproc.main import create_grpc_server
 
 from .conftest import body_request, header_request
@@ -18,19 +20,57 @@ from .conftest import body_request, header_request
 async def test_aio_server_receives_processing_message_above_four_mibibytes(
     engine_client, caplog
 ) -> None:
-    settings = Settings(grpc_maximum_concurrent_rpcs=1)
+    settings = Settings(
+        grpc_maximum_concurrent_rpcs=2,
+        grpc_max_receive_message_bytes=56 * MEBIBYTE + 65_536,
+        native=NativeSettings(enabled=True),
+    )
     server = create_grpc_server(settings, engine_client)
     port = server.add_insecure_port("127.0.0.1:0")
     await server.start()
     channel = grpc.aio.insecure_channel(
         f"127.0.0.1:{port}",
-        options=[("grpc.max_send_message_length", settings.grpc_max_receive_message_bytes)],
+        options=[
+            ("grpc.max_send_message_length", settings.grpc_max_receive_message_bytes),
+            ("grpc.max_receive_message_length", settings.grpc_max_receive_message_bytes),
+        ],
     )
 
     async def requests(large=True):
         yield header_request()
         if large:
             yield body_request(b"x" * (4 * 1_048_576 + 1), end_of_stream=False)
+
+    async def native_requests(path, payload=None, *, operation="document-source"):
+        whisper = operation == "audio-transcriptions"
+        destination = "self-hosted/stt-general" if whisper else "self-hosted/docling-standard"
+        metadata = {
+            "contract_version": 1,
+            "request_id": "large-native-upload",
+            "principal_id": "app-principal",
+            "binding_id": "self-hosted",
+            "destination_id": destination,
+            "operation_id": operation,
+            "policy_revision": "example-revision",
+            "permissions": ["llm:invoke", f"model:{destination}:invoke"],
+            "upstream_model": "different/native-stt" if whisper else None,
+            "max_request_bytes": (26 if whisper else 56) * MEBIBYTE,
+            "max_file_bytes": (25 if whisper else 20) * MEBIBYTE,
+            "max_total_file_bytes": (25 if whisper else 40) * MEBIBYTE,
+        }
+        content_type = "multipart/form-data; boundary=example" if whisper else "application/json"
+        method = "GET" if payload is None else "POST"
+        header = header_request(
+            {":method": method, ":path": path, "content-type": content_type},
+            end_of_stream=payload is None,
+            policy=None,
+        )
+        header.metadata_context.filter_metadata[NATIVE_ADMISSION].update(metadata)
+        yield header
+        if payload is not None:
+            body = body_request(payload, policy=None)
+            body.metadata_context.filter_metadata[NATIVE_ADMISSION].update(metadata)
+            yield body
 
     try:
         stub = ext_proc_pb2_grpc.ExternalProcessorStub(channel)
@@ -52,13 +92,20 @@ async def test_aio_server_receives_processing_message_above_four_mibibytes(
         assert "request_id=stream-open-id" in caplog.text
         assert await mismatched.read() is grpc.aio.EOF
         await mismatched.done_writing()
-        active = stub.Process()
-        await active.write(header_request())
-        assert (await active.read()).HasField("request_headers")
+        first_active, second_active = stub.Process(), stub.Process()
+        await asyncio.gather(
+            first_active.write(header_request()), second_active.write(header_request())
+        )
+        first_ack, second_ack = await asyncio.gather(first_active.read(), second_active.read())
+        assert first_ack.HasField("request_headers") and second_ack.HasField("request_headers")
         busy = stub.Process(metadata=(("x-request-id", "overload-request"),))
         # No ProcessingRequest is sent: stream-open metadata must suffice for app admission.
         overload = await asyncio.wait_for(busy.read(), timeout=5)
         assert overload.immediate_response.status.code == 503
+        assert all(
+            item.header.key != "x-neurwerk-native-admission"
+            for item in overload.immediate_response.headers.set_headers
+        )
         error = json.loads(overload.immediate_response.body)["error"]
         assert error["request_id"] == "overload-request"
         assert error["code"] == "capacity_unavailable"
@@ -75,8 +122,41 @@ async def test_aio_server_receives_processing_message_above_four_mibibytes(
         )
         assert await busy.read() is grpc.aio.EOF
         await busy.done_writing()
-        active.cancel()
-        await active.code()
+        metadata = (("x-request-id", "large-native-upload"),)
+        soft_limit = stub.Process(metadata=metadata, timeout=5)
+        native_headers = native_requests("/v1/convert/source", b"")
+        await soft_limit.write(await anext(native_headers))
+        await native_headers.aclose()
+        soft_denial = await soft_limit.read()
+        assert soft_denial.immediate_response.status.code == 503
+        assert NATIVE_PROOF not in soft_denial.dynamic_metadata.fields
+        assert [
+            item.header.value
+            for item in soft_denial.immediate_response.headers.set_headers
+            if item.header.key == "x-neurwerk-native-admission"
+        ] == ["not-forwarded"]
+        assert await soft_limit.read() is grpc.aio.EOF
+        await soft_limit.done_writing()
+        invalid = stub.Process(metadata=metadata, timeout=5)
+        invalid_headers = native_requests("/v1/convert/source", b"")
+        unauthorized = await anext(invalid_headers)
+        unauthorized.metadata_context.filter_metadata[NATIVE_ADMISSION].fields[
+            "permissions"
+        ].list_value.values[1].string_value = "model:wrong:invoke"
+        await invalid.write(unauthorized)
+        await invalid_headers.aclose()
+        invalid_denial = await invalid.read()
+        assert invalid_denial.immediate_response.status.code == 503
+        assert not [
+            item
+            for item in invalid_denial.immediate_response.headers.set_headers
+            if item.header.key == "x-neurwerk-native-admission"
+        ]
+        assert await invalid.read() is grpc.aio.EOF
+        await invalid.done_writing()
+        first_active.cancel()
+        second_active.cancel()
+        await asyncio.gather(first_active.code(), second_active.code())
         # Cancellation must release admission without restarting the process.
         admitted = False
         for _ in range(50):
@@ -90,6 +170,78 @@ async def test_aio_server_receives_processing_message_above_four_mibibytes(
                 admitted = True
                 break
         assert admitted
+        token = base64.b64encode(b"x" * (20 * MEBIBYTE)).decode()
+        source = {"kind": "file", "filename": "example.txt", "base64_string": token}
+        payload = json.dumps({"sources": [source, source]}).encode()
+        document = [
+            reply
+            async for reply in stub.Process(
+                native_requests("/v1/convert/source", payload), metadata=metadata
+            )
+        ]
+        assert len(document) == 2
+        assert document[-1].HasField("request_body")
+        assert NATIVE_PROOF in document[-1].dynamic_metadata.fields
+        assert not document[-1].request_body.response.HasField("body_mutation")
+        del token, source, payload
+        audio = (
+            b'--example\r\nContent-Disposition: form-data; name="file"; filename="example.wav"'
+            b"\r\n\r\n"
+            + b"x" * (5 * MEBIBYTE)
+            + b'\r\n--example\r\nContent-Disposition: form-data; name="model"\r\n\r\n'
+        )
+        audio_replies = [
+            reply
+            async for reply in stub.Process(
+                native_requests(
+                    "/v1/audio/transcriptions",
+                    audio + b"self-hosted/stt-general\r\n--example--\r\n",
+                    operation="audio-transcriptions",
+                ),
+                metadata=metadata,
+            )
+        ]
+        assert len(audio_replies) == 2
+        assert NATIVE_PROOF in audio_replies[-1].dynamic_metadata.fields
+        assert audio_replies[-1].request_body.response.body_mutation.body == (
+            audio + b"different/native-stt\r\n--example--\r\n"
+        )
+
+        upload = stub.Process(metadata=metadata, timeout=5)
+        upload_messages = native_requests("/v1/convert/source", b"")
+        await upload.write(await anext(upload_messages))
+        await upload_messages.aclose()
+        assert (await upload.read()).HasField("request_headers")
+        for operation, path in (
+            ("document-status", "/self-hosted/api/v1/document/status/safe-job?wait=1"),
+            ("document-result", "/self-hosted/api/v1/document/result/safe-job"),
+        ):
+            poll = [
+                reply
+                async for reply in stub.Process(
+                    native_requests(path, operation=operation), metadata=metadata, timeout=5
+                )
+            ]
+            assert len(poll) == 1
+            assert poll[0].HasField("request_headers")
+            proof = poll[0].dynamic_metadata.fields[NATIVE_PROOF].struct_value
+            assert proof.fields["operation_id"].string_value == operation
+        competing = [
+            reply
+            async for reply in stub.Process(
+                native_requests("/v1/convert/source", b"{}"), metadata=metadata, timeout=5
+            )
+        ]
+        assert len(competing) == 1
+        assert competing[0].immediate_response.status.code == 503
+        assert NATIVE_PROOF not in competing[0].dynamic_metadata.fields
+        assert [
+            item.header.value
+            for item in competing[0].immediate_response.headers.set_headers
+            if item.header.key == "x-neurwerk-native-admission"
+        ] == ["not-forwarded"]
+        upload.cancel()
+        await upload.code()
     finally:
         await channel.close()
         await server.stop(grace=None)

@@ -20,6 +20,14 @@ from agentgateway_extproc.config.settings import Settings
 from agentgateway_extproc.gen import ext_proc_pb2, ext_proc_pb2_grpc
 from agentgateway_extproc.lib.docling import DoclingClient
 from agentgateway_extproc.lib.engine.client import EngineClient
+from agentgateway_extproc.lib.native_admission import (
+    NATIVE_ADMISSION,
+    NATIVE_ADMISSION_HEADER,
+    NATIVE_NOT_FORWARDED,
+    NATIVE_PROOF,
+    NativeRequest,
+    NativeRequestError,
+)
 from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
 from agentgateway_extproc.lib.pipeline.diagnostics import (
     diagnostic_json,
@@ -83,23 +91,117 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
         self._preferences_client = preferences_client
         self._active = 0
         self._buffered_bytes = 0
+        self._native_active = False
 
     @override
     async def Process(
         self, request_iterator: AsyncIterator[ext_proc_pb2.ProcessingRequest], context: object
-    ) -> AsyncIterator[ext_proc_pb2.ProcessingResponse]:
+    ) -> AsyncGenerator[ext_proc_pb2.ProcessingResponse, None]:
         """Process one Envoy bidirectional stream."""
         correlation_id = _initial_request_id(context)
         if self._active >= self._settings.grpc_maximum_concurrent_rpcs:
-            yield _overloaded(correlation_id, debug=self._settings.error_log_level == "debug")
+            yield await self._soft_overload(request_iterator, correlation_id)
             return
         self._active += 1
         try:
-            async with aclosing(self._process(request_iterator, context, correlation_id)) as stream:
+            first = await anext(request_iterator, None)
+            processing = (
+                self._process_native(first, request_iterator, correlation_id)
+                if first is not None and NATIVE_ADMISSION in first.metadata_context.filter_metadata
+                else self._process(
+                    _request_messages(first, request_iterator), context, correlation_id
+                )
+            )
+            del first
+            async with aclosing(processing) as stream:
                 async for response in stream:
                     yield response
         finally:
             self._active -= 1
+
+    async def _soft_overload(
+        self,
+        requests: AsyncIterator[ext_proc_pb2.ProcessingRequest],
+        correlation_id: str | None,
+    ) -> ext_proc_pb2.ProcessingResponse:
+        native_post = False
+        if self._settings.native.enabled and correlation_id is not None:
+            # The transport hard cap bounds these lookaheads. Never acknowledge
+            # headers or request upload bytes while at the application limit.
+            try:
+                async with asyncio.timeout(1):
+                    first = await anext(requests, None)
+                if first is not None and NATIVE_ADMISSION in first.metadata_context.filter_metadata:
+                    native = NativeRequest.from_headers(
+                        first, correlation_id, self._settings.native
+                    )
+                    native_post = bool(native.media_type)
+            except (TimeoutError, ValueError):
+                pass
+        return _overloaded(
+            correlation_id,
+            debug=self._settings.error_log_level == "debug",
+            native_not_forwarded=native_post,
+        )
+
+    async def _process_native(
+        self,
+        first: ext_proc_pb2.ProcessingRequest,
+        request_iterator: AsyncIterator[ext_proc_pb2.ProcessingRequest],
+        correlation_id: str | None,
+    ) -> AsyncGenerator[ext_proc_pb2.ProcessingResponse, None]:
+        active_streams.inc()
+        acquired = False
+        worker: asyncio.Task[bytes | None] | None = None
+        try:
+            native = NativeRequest.from_headers(first, correlation_id, self._settings.native)
+            admission = first.metadata_context.filter_metadata[NATIVE_ADMISSION].SerializeToString(
+                deterministic=True
+            )
+            del first
+            headers = ext_proc_pb2.ProcessingResponse(
+                request_headers=ext_proc_pb2.HeadersResponse()
+            )
+            if not native.media_type:
+                headers.dynamic_metadata.update({NATIVE_PROOF: native.admission.proof()})
+                yield headers
+                return
+            if self._native_active:
+                yield _overloaded(correlation_id, native_not_forwarded=True)
+                return
+            self._native_active = acquired = True
+            yield headers
+            body = await _native_body(
+                admission, request_iterator, native.admission.max_request_bytes
+            )
+            worker = asyncio.create_task(asyncio.to_thread(native.validate_body, body))
+            replacement = await asyncio.shield(worker)
+            yield _native_body_response(native, replacement)
+        except NativeRequestError as exc:
+            yield immediate_response(
+                exc.status,
+                '{"error":{"code":"native_request_rejected","message":"Native request rejected"}}',
+            )
+        except Exception:
+            errors_total.labels(type="processing").inc()
+            yield immediate_response(
+                503,
+                '{"error":{"code":"native_processing_failed",'
+                '"message":"Native processing failed"}}',
+            )
+        finally:
+            if acquired:
+                if worker is not None and not worker.done():
+                    # The client may leave while the validator still owns the payload.
+                    worker.add_done_callback(self._native_finished)
+                else:
+                    self._native_active = False
+            active_streams.dec()
+
+    def _native_finished(self, worker: asyncio.Task[bytes | None]) -> None:
+        if not worker.cancelled():
+            worker.exception()
+        self._native_active = False
 
     def _reserve_body(self, request: ext_proc_pb2.ProcessingRequest) -> int | None:
         size = len(request.request_body.body) if request.HasField("request_body") else 0
@@ -255,6 +357,61 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
             )
 
 
+async def _request_messages(
+    first: ext_proc_pb2.ProcessingRequest | None,
+    remaining: AsyncIterator[ext_proc_pb2.ProcessingRequest],
+) -> AsyncIterator[ext_proc_pb2.ProcessingRequest]:
+    if first is not None:
+        yield first
+        del first
+    async for request in remaining:
+        yield request
+
+
+async def _native_body(
+    admission: bytes,
+    remaining: AsyncIterator[ext_proc_pb2.ProcessingRequest],
+    maximum: int,
+) -> bytes:
+    pending = bytearray()
+    async for message in remaining:
+        metadata = message.metadata_context.filter_metadata
+        if not message.HasField("request_body") or message.observability_mode:
+            raise NativeRequestError(403)
+        content = message.request_body.body
+        terminal = message.request_body.end_of_stream
+        # AgentGateway can omit all metadata on an empty marker after a buffered
+        # body with skipped HTTP trailers. Every content-bearing callback stays bound.
+        empty_terminal = terminal and not content and pending and not metadata
+        if not empty_terminal and (
+            NATIVE_ADMISSION not in metadata
+            or metadata[NATIVE_ADMISSION].SerializeToString(deterministic=True) != admission
+        ):
+            raise NativeRequestError(403)
+        if len(pending) + len(content) > maximum:
+            raise NativeRequestError(413)
+        if terminal:
+            return b"".join((pending, content)) if pending else content
+        pending.extend(content)
+    raise NativeRequestError()
+
+
+def _native_body_response(
+    native: NativeRequest, replacement: bytes | None
+) -> ext_proc_pb2.ProcessingResponse:
+    response = ext_proc_pb2.ProcessingResponse(request_body=ext_proc_pb2.BodyResponse())
+    if replacement is not None:
+        if len(replacement) > native.admission.max_request_bytes:
+            raise NativeRequestError(413)
+        mutation = response.request_body.response
+        mutation.body_mutation.body = replacement
+        mutation.header_mutation.set_headers.add(
+            header={"key": "content-length", "value": str(len(replacement))}, append_action=2
+        )
+    response.dynamic_metadata.update({NATIVE_PROOF: native.admission.proof()})
+    return response
+
+
 def _initial_request_id(context: object) -> str | None:
     """Read only a single bounded gateway correlation value from gRPC stream metadata."""
     metadata = getattr(context, "invocation_metadata", None)
@@ -280,7 +437,7 @@ def _log_committed_limit(handler: StreamHandler, phase: StreamPhase, exc: Except
 
 
 def _overloaded(
-    correlation_id: str | None = None, *, debug: bool = False
+    correlation_id: str | None = None, *, debug: bool = False, native_not_forwarded: bool = False
 ) -> ext_proc_pb2.ProcessingResponse:
     """Reject before forwarding any request or unprocessed response content."""
     errors_total.labels(type="overloaded").inc()
@@ -304,6 +461,10 @@ def _overloaded(
     response.immediate_response.headers.set_headers.add(
         header={"key": "retry-after", "value": "1"}, append_action=2
     )
+    if native_not_forwarded:
+        response.immediate_response.headers.set_headers.add(
+            header={"key": NATIVE_ADMISSION_HEADER, "value": NATIVE_NOT_FORWARDED}, append_action=2
+        )
     return response
 
 

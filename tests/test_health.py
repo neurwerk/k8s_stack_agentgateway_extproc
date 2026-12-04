@@ -9,6 +9,8 @@ from agentgateway_extproc.config.settings import EngineSettings
 from agentgateway_extproc.controllers.health import create_http_app
 from agentgateway_extproc.lib.engine.client import EngineClient
 
+from .conftest import mock_http_session
+
 
 def test_health_endpoint() -> None:
     """Health responds without authentication."""
@@ -34,7 +36,7 @@ def _engine_client(status: int) -> EngineClient:
 
     return EngineClient(
         EngineSettings(base_url="https://pii-engine.test"),
-        httpx.AsyncClient(
+        mock_http_session(
             transport=httpx.MockTransport(handler), base_url="https://pii-engine.test"
         ),
     )

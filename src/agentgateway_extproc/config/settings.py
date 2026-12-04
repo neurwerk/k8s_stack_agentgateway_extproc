@@ -16,6 +16,11 @@ DEFAULT_GRPC_MAX_RECEIVE_MESSAGE_BYTES = 6 * MEBIBYTE + 65_536
 MAX_UPLOAD_REQUEST_BYTES = 64 * MEBIBYTE
 MAX_GRPC_RECEIVE_MESSAGE_BYTES = 65 * MEBIBYTE + 65_536
 MAX_ENGINE_TIMEOUT_SECONDS = 615.0
+NATIVE_WIRE_BYTES = 56 * MEBIBYTE
+NATIVE_AUDIO_WIRE_BYTES = 26 * MEBIBYTE
+NATIVE_AUDIO_FILE_BYTES = 25 * MEBIBYTE
+DOCLING_FILE_BYTES = 20 * MEBIBYTE
+DOCLING_TOTAL_FILE_BYTES = 40 * MEBIBYTE
 
 
 class EngineSettings(BaseModel):
@@ -45,6 +50,9 @@ class DoclingSettings(BaseModel):
     allow_http: bool = False
     ca_cert: str | None = None
     api_key: SecretStr | None = None
+    mode: Literal["direct", "gateway"] = "direct"
+    gateway_base_url: str | None = None
+    gateway_api_key: SecretStr | None = None
     timeout: float = Field(default=360, gt=0, le=3660)
     document_timeout: float = Field(default=300, gt=0, le=3600)
     file_bytes: int = Field(default=20 * MEBIBYTE, ge=1, le=40 * MEBIBYTE)
@@ -56,20 +64,36 @@ class DoclingSettings(BaseModel):
     @model_validator(mode="after")
     def validate_service(self) -> DoclingSettings:
         """Require a fixed service origin, explicit HTTP opt-in and a credential."""
-        url = urlsplit(self.base_url)
+        gateway = self.mode == "gateway"
+        url = urlsplit((self.gateway_base_url or "") if gateway else self.base_url)
+        credential = self.gateway_api_key if gateway else self.api_key
         if self.enabled and (
-            url.scheme not in ({"https", "http"} if self.allow_http else {"https"})
+            url.scheme not in ({"https", "http"} if self.allow_http and not gateway else {"https"})
             or not url.hostname
             or url.username is not None
             or url.password is not None
             or url.query
             or url.fragment
             or url.path not in {"", "/"}
-            or not self.api_key
-            or not self.api_key.get_secret_value()
+            or not credential
+            or not credential.get_secret_value()
+            or (gateway and self.api_key is not None)
         ):
-            raise ValueError("Docling requires an HTTPS origin and API key")  # noqa: TRY003
+            raise ValueError("Docling requires a fixed origin and the selected mode's credential")  # noqa: TRY003
         return self
+
+
+class NativeSettings(BaseModel):
+    """Bound the request-only native validator independently of chat admission."""
+
+    enabled: bool = False
+    max_request_bytes: int = Field(default=NATIVE_WIRE_BYTES, ge=1, le=NATIVE_WIRE_BYTES)
+    whisper_max_request_bytes: int = Field(
+        default=NATIVE_AUDIO_WIRE_BYTES, ge=1, le=NATIVE_AUDIO_WIRE_BYTES
+    )
+    whisper_max_file_bytes: int = Field(
+        default=NATIVE_AUDIO_FILE_BYTES, ge=1, le=NATIVE_AUDIO_FILE_BYTES
+    )
 
 
 class ImageInspectionSettings(BaseModel):
@@ -139,6 +163,7 @@ class Settings(BaseSettings):
     engine: EngineSettings = Field(default_factory=EngineSettings)
     compatibility: CompatibilitySettings = Field(default_factory=CompatibilitySettings)
     docling: DoclingSettings = Field(default_factory=DoclingSettings)
+    native: NativeSettings = Field(default_factory=NativeSettings)
     image_inspection: ImageInspectionSettings = Field(default_factory=ImageInspectionSettings)
     notice_preferences: NoticePreferencesSettings = Field(default_factory=NoticePreferencesSettings)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "WARNING"
@@ -171,6 +196,10 @@ class Settings(BaseSettings):
         """Keep the gRPC envelope larger than every accepted request body."""
         if self.grpc_max_receive_message_bytes <= self.max_request_bytes:
             raise ValueError("grpc receive limit must exceed max_request_bytes")  # noqa: TRY003
+        if self.native.enabled and (
+            self.grpc_max_receive_message_bytes < self.native.max_request_bytes + 65_536
+        ):
+            raise ValueError("native requests require an additional 64 KiB gRPC envelope")  # noqa: TRY003
         return self
 
 

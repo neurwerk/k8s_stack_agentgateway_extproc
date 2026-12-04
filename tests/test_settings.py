@@ -5,7 +5,6 @@ from __future__ import annotations
 import ssl
 from unittest.mock import patch
 
-import httpx
 import pytest
 from pydantic import ValidationError
 
@@ -19,6 +18,7 @@ from agentgateway_extproc.config.settings import (
     Settings,
 )
 from agentgateway_extproc.lib.docling import DoclingClient
+from agentgateway_extproc.lib.http import create_session
 from agentgateway_extproc.metrics import engine_request_latency_seconds
 
 
@@ -123,14 +123,12 @@ async def test_docling_http_opt_in_keeps_https_ca_verification():
         patch(
             "agentgateway_extproc.lib.docling.ssl.create_default_context", return_value=context
         ) as ca,
-        patch(
-            "agentgateway_extproc.lib.docling.httpx.AsyncClient", wraps=httpx.AsyncClient
-        ) as client,
+        patch("agentgateway_extproc.lib.docling.create_session", wraps=create_session) as client,
     ):
         docling = DoclingClient(settings)
         await docling.close()
     ca.assert_called_once_with(cafile="/synthetic/ca.pem")
-    assert client.call_args.kwargs["verify"] is context
+    assert client.call_args.kwargs["tls"] is context
     assert context.check_hostname
     assert context.verify_mode == ssl.CERT_REQUIRED
 

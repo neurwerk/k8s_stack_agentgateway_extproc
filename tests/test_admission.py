@@ -1,5 +1,6 @@
 """Exercise admission, credential isolation and a single canonical dispatch decision."""
 
+import base64
 import json
 import operator
 from copy import deepcopy
@@ -12,13 +13,17 @@ from google.protobuf.json_format import MessageToDict
 from pydantic import ValidationError
 
 from agentgateway_extproc.config.settings import (
+    MEBIBYTE,
     EngineSettings,
+    NativeSettings,
     NoticePreferencesSettings,
     Settings,
 )
 from agentgateway_extproc.controllers.grpc_servicer import ExtProcServicer
 from agentgateway_extproc.gen import ext_proc_pb2
+from agentgateway_extproc.lib.docling import DoclingClient
 from agentgateway_extproc.lib.engine.client import EngineClient
+from agentgateway_extproc.lib.native_admission import NATIVE_ADMISSION, NATIVE_PROOF
 from agentgateway_extproc.lib.notice.preferences import DEFAULT_PREFERENCES, NoticePreferencesClient
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
 from agentgateway_extproc.models.admission import AdmissionEnvelope, metadata_from_request
@@ -32,6 +37,7 @@ from .conftest import (
     header_request,
     mcp_headers,
     mcp_policy,
+    mock_http_session,
     request_json,
     response_body,
     response_headers,
@@ -102,7 +108,7 @@ async def test_canonical_source_selector_and_session_ignore_spoofed_hints(
         calls.append((json.loads(request.content), request.headers["x-pii-session-key"]))
         return httpx.Response(200, json=segment_reply(engine_reply))
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(analyze)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(analyze)) as http:
         client = EngineClient(EngineSettings(base_url="https://engine.example.test"), http)
         for requested in ("example-chat", "provider-chat", "second-provider"):
             handler = StreamHandler(client)
@@ -146,7 +152,7 @@ async def test_one_resolution_drives_permissions_policy_and_final_provider_model
         assert SECRET not in str(request.headers) + request.content.decode()
         return httpx.Response(200, json=segment_reply(engine_reply))
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(analyze)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(analyze)) as http:
         client = EngineClient(EngineSettings(base_url="https://engine.example.test"), http)
         handler = StreamHandler(client)
         original = headers(
@@ -290,26 +296,266 @@ async def test_envelope_is_locked_including_binding_and_permissions(
 
 
 @pytest.mark.parametrize(
-    "model,permissions,status",
+    "model,permissions,status,operation",
     [
-        ("model-on-another-binding", ["llm:invoke", "model:model-on-another-binding:invoke"], 400),
-        ("provider-chat", ["llm:invoke"], 403),
+        (
+            "model-on-another-binding",
+            ["llm:invoke", "model:model-on-another-binding:invoke"],
+            400,
+            None,
+        ),
+        ("provider-chat", ["llm:invoke"], 403, None),
+        ("ok", None, None, "audio-transcriptions"),
+        ("missing", None, 400, "audio-transcriptions"),
+        ("duplicate", None, 400, "audio-transcriptions"),
+        ("conflict", None, 400, "audio-transcriptions"),
+        ("unknown", None, 400, "audio-transcriptions"),
+        ("no-grant", ["llm:invoke", "model:other:invoke"], 403, "audio-transcriptions"),
+        ("ok", None, None, "document-file"),
+        ("ok", None, None, "document-file-async"),
+        ("ok", None, None, "document-source"),
+        ("ok", None, None, "document-source-async"),
+        ("ok", None, None, "document-status"),
+        ("ok", None, None, "document-result"),
+        ("file-limit", None, 413, "document-file"),
+        ("total-limit", None, 413, "document-file"),
+        ("file-limit", None, 413, "document-source"),
+        ("total-limit", None, 413, "document-source"),
+        ("invalid-base64", None, 400, "document-source"),
+        ("ok", None, None, "audio-speech"),
+        ("native-model", None, 400, "audio-speech"),
+        ("duplicate", None, 400, "audio-speech"),
+        ("ok", None, None, "audio-voices"),
+        ("no-grant", ["llm:invoke", "model:other:invoke"], 403, "audio-voices"),
+        ("ok", None, None, "audio-speech-timestamps"),
+        ("model-in-vad", None, 400, "audio-speech-timestamps"),
+        ("ok", None, None, "audio-diarization-stream"),
+        ("no-upgrade", None, 400, "audio-diarization-stream"),
+        ("ner-german", None, None, "ner-predict"),
+        ("ner-english", None, None, "ner-predict"),
+        ("ner-multilingual", None, 403, "ner-predict"),
+        ("wrong-path", None, 403, "ner-predict"),
+        ("ner-german", None, None, "ner-extract"),
+        ("ner-english", None, None, "ner-extract"),
+        ("ner-multilingual", None, None, "ner-extract"),
+        ("labels", None, 400, "ner-extract"),
     ],
 )
-async def test_selection_outside_binding_or_grant_never_reaches_analysis(
-    admission, engine_client, model, permissions, status
+async def test_selection_outside_binding_or_grant_never_reaches_analysis(  # noqa: C901
+    admission, engine_client, model, permissions, status, operation
 ):
-    admission["request_context"]["permissions"] = permissions
-    with patch.object(engine_client, "analyze_request", new_callable=AsyncMock) as analyze:
-        replies = await exchange(
-            engine_client,
-            [
-                header_request(headers(), policy=admission),
-                body_request(body(model), policy=admission),
-            ],
+    if operation is None:
+        admission["request_context"]["permissions"] = permissions
+        with patch.object(engine_client, "analyze_request", new_callable=AsyncMock) as analyze:
+            replies = await exchange(
+                engine_client,
+                [
+                    header_request(headers(), policy=admission),
+                    body_request(body(model), policy=admission),
+                ],
+            )
+        analyze.assert_not_awaited()
+        assert replies[-1].immediate_response.status.code == status
+        return
+
+    whisper = operation == "audio-transcriptions"
+    vad = operation == "audio-speech-timestamps"
+    document = operation.startswith("document-")
+    owner = {
+        "audio-transcriptions": "stt-general",
+        "audio-speech": "tts-german",
+        "audio-voices": "tts-german",
+        "audio-speech-timestamps": "vad-general",
+        "audio-diarization-stream": "diarization-general",
+    }.get(
+        operation,
+        "docling-standard" if document else model if model.startswith("ner-") else "ner-german",
+    )
+    destination = f"self-hosted/{owner}"
+    request_limit, file_limit, total_limit = (
+        (26, 25, 25) if whisper or vad else (56, 20, 40) if document else (1, 1, 1)
+    )
+    metadata = {
+        "contract_version": 1,
+        "request_id": "native-request",
+        "principal_id": "app-principal",
+        "binding_id": "self-hosted",
+        "destination_id": destination,
+        "operation_id": operation,
+        "policy_revision": "example-revision",
+        "permissions": permissions or ["llm:invoke", f"model:{destination}:invoke"],
+        "upstream_model": {
+            "audio-transcriptions": "different/native-stt",
+            "audio-speech": "tts-german",
+            "audio-voices": "tts-german",
+        }.get(operation, None if document else ""),
+        "max_request_bytes": request_limit * MEBIBYTE,
+        "max_file_bytes": file_limit * MEBIBYTE,
+        "max_total_file_bytes": total_limit * MEBIBYTE,
+    }
+    path_owner = "ner-english" if model == "wrong-path" else owner
+    method, path = {
+        "audio-transcriptions": ("POST", "/self-hosted/api/v1/audio/transcriptions?example=1"),
+        "document-file": ("POST", "/self-hosted/api/v1/document/file"),
+        "document-file-async": ("POST", "/v1/convert/file/async"),
+        "document-source": ("POST", "/v1/convert/source"),
+        "document-source-async": ("POST", "/self-hosted/api/v1/document/source/async"),
+        "document-status": ("GET", "/self-hosted/api/v1/document/status/safe-job?wait=1"),
+        "document-result": ("GET", "/v1/result/safe-job"),
+        "audio-speech": ("POST", "/self-hosted/api/v1/audio/speech"),
+        "audio-voices": ("GET", "/self-hosted/api/v1/audio/voices"),
+        "audio-speech-timestamps": ("POST", "/v1/audio/speech/timestamps"),
+        "audio-diarization-stream": ("GET", "/self-hosted/api/v1/audio/diarization/stream"),
+        "ner-predict": ("POST", f"/self-hosted/api/v1/models/{path_owner}:predict"),
+        "ner-extract": ("POST", f"/self-hosted/api/v1/models/{owner}:extract"),
+    }[operation]
+    multipart = "multipart/form-data; boundary=example-boundary"
+    content_type = (
+        "application/json"
+        if operation.startswith(("document-source", "ner-")) or operation == "audio-speech"
+        else multipart
+    )
+    expected_body = b""
+    payload = b""
+    if whisper:
+        file_part = (
+            b'--example-boundary\r\nContent-Disposition: form-data; name="file"; filename="a.wav"'
+            b"\r\n\r\n\xffself-hosted/stt-general\x00\r\n"
         )
+        option = b'--example-boundary\r\nContent-Disposition: form-data; name="prompt"\r\n\r\n'
+        model_header = b'--example-boundary\r\nContent-Disposition: form-data; name="model"\r\n\r\n'
+        suffix = option + b"second\r\n--example-boundary--\r\n"
+        prefix = option + b"first\r\n" + file_part
+        canonical = b"self-hosted/stt-general\r\n"
+        canonical_field = model_header + canonical
+        other_field = model_header + b"other-model\r\n"
+        field = {
+            "missing": b"",
+            "duplicate": canonical_field + canonical_field,
+            "conflict": canonical_field + other_field,
+            "unknown": other_field,
+        }.get(model, canonical_field)
+        payload = prefix + field + suffix
+        expected_body = prefix + model_header + b"different/native-stt\r\n" + suffix
+    elif vad:
+        payload = (
+            b'--example-boundary\r\nContent-Disposition: form-data; name="file"; filename="a.wav"'
+            b"\r\n\r\nRIFF\x00WAVE\r\n"
+        )
+        if model == "model-in-vad":
+            payload += (
+                b'--example-boundary\r\nContent-Disposition: form-data; name="model"'
+                b"\r\n\r\nself-hosted/vad-general\r\n"
+            )
+        payload += b"--example-boundary--\r\n"
+    elif operation == "audio-speech":
+        payload = (
+            b' { "input": "self-hosted/tts-german", "model" : "self-hosted/tts-german",'
+            b' "speed":1.125, "response_format":"wav" }\n'
+        )
+        expected_body = payload.replace(
+            b'"model" : "self-hosted/tts-german"', b'"model" : "tts-german"'
+        )
+        payload = {
+            "native-model": expected_body,
+            "duplicate": b'{"model":"self-hosted/tts-german","model":"self-hosted/tts-german"}',
+        }.get(model, payload)
+    elif operation == "ner-predict":
+        payload = b'{"instances":["Example"]}'
+    elif operation == "ner-extract":
+        payload = (
+            b'{"text":"Example","labels":["extra"]}' if model == "labels" else b'{"text":"Example"}'
+        )
+    elif method == "POST":
+        sizes = {
+            "file-limit": (20 * MEBIBYTE + 1,),
+            "total-limit": (20 * MEBIBYTE, 20 * MEBIBYTE, MEBIBYTE),
+        }.get(model, (20 * MEBIBYTE,) * 2 if not operation.endswith("-async") else (4,))
+        if content_type == multipart:
+            part = (
+                b'--example-boundary\r\nContent-Disposition: form-data; name="files";'
+                b' filename="example.txt"\r\n\r\n'
+            )
+            payload = b"".join(part + b"x" * size + b"\r\n" for size in sizes)
+            payload += b"--example-boundary--\r\n"
+        else:
+            encoded = (
+                ["invalid!"]
+                if model == "invalid-base64"
+                else [base64.b64encode(b"x" * size).decode() for size in sizes]
+            )
+            payload = json.dumps(
+                {
+                    "sources": [
+                        {"kind": "file", "filename": "example.txt", "base64_string": item}
+                        for item in encoded
+                    ]
+                }
+            ).encode()
+    request_headers = {
+        ":method": method,
+        ":path": path,
+        "authorization": f"Bearer {SECRET}",
+        "content-type": content_type,
+        "content-length": str(len(payload)),
+    }
+    if operation == "audio-diarization-stream" and model != "no-upgrade":
+        request_headers |= {
+            "upgrade": "websocket",
+            "connection": "keep-alive, Upgrade",
+            "sec-websocket-version": "13",
+            "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+        }
+    initial = header_request(request_headers, end_of_stream=method == "GET", policy=None)
+    messages = [initial, body_request(payload, policy=None)] if method == "POST" else [initial]
+    for message in messages:
+        message.metadata_context.filter_metadata[NATIVE_ADMISSION].update(metadata)
+    context = Mock()
+    context.invocation_metadata.return_value = (("x-request-id", "native-request"),)
+    settings = Settings(
+        native=NativeSettings(enabled=True),
+        grpc_max_receive_message_bytes=56 * MEBIBYTE + 65_536,
+    )
+    docling = Mock(spec=DoclingClient)
+    servicer = ExtProcServicer(engine_client, settings, docling)
+
+    async def requests():
+        for message in messages:
+            yield message
+
+    with patch.object(engine_client, "analyze_request", new_callable=AsyncMock) as analyze:
+        replies = [reply async for reply in servicer.Process(requests(), context)]
     analyze.assert_not_awaited()
-    assert replies[-1].immediate_response.status.code == status
+    assert docling.mock_calls == []
+    assert all(SECRET not in str(reply.dynamic_metadata) for reply in replies)
+    if status:
+        assert replies[-1].immediate_response.status.code == status
+        assert all(NATIVE_PROOF not in reply.dynamic_metadata.fields for reply in replies)
+        return
+    assert len(replies) == (2 if method == "POST" else 1)
+    assert len(replies[0].request_headers.response.header_mutation.set_headers) == 0
+    proof = MessageToDict(replies[-1].dynamic_metadata)[NATIVE_PROOF]
+    assert proof == {
+        key: metadata[key]
+        for key in (
+            "contract_version",
+            "request_id",
+            "principal_id",
+            "binding_id",
+            "destination_id",
+            "operation_id",
+            "policy_revision",
+        )
+    }
+    assert method == "GET" or NATIVE_PROOF not in replies[0].dynamic_metadata.fields
+    mutation = replies[-1].request_body.response
+    if expected_body:
+        assert mutation.body_mutation.body == expected_body
+        assert [
+            (item.header.key, item.header.value) for item in mutation.header_mutation.set_headers
+        ] == [("content-length", str(len(expected_body)))]
+    else:
+        assert not mutation.HasField("body_mutation")
 
 
 @pytest.mark.parametrize(
@@ -829,7 +1075,7 @@ async def test_attachment_conversion_uses_the_same_alias_selection(admission, en
 
     engine_client = EngineClient(
         EngineSettings(base_url="https://engine.example.test"),
-        httpx.AsyncClient(transport=httpx.MockTransport(analyze)),
+        mock_http_session(transport=httpx.MockTransport(analyze)),
     )
     admission["destination_policy"]["document_modes"]["example-chat"] = "extract-text"
     admission["destination_policy"]["face_protection"]["example-chat"] = True
@@ -982,7 +1228,7 @@ async def test_v5_notice_identity_uses_neurwerk_key_and_existing_cache(
         assert SECRET not in str(request.url) + str(request.headers)
         return httpx.Response(200, json=DEFAULT_PREFERENCES.model_dump())
 
-    async with httpx.AsyncClient(
+    async with mock_http_session(
         transport=httpx.MockTransport(lookup), base_url="https://studio.example.test"
     ) as http:
         preferences = NoticePreferencesClient(

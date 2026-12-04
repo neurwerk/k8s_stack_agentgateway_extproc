@@ -35,6 +35,7 @@ from .conftest import (
     REVERSIBLE_TOKEN,
     body_request,
     header_request,
+    mock_http_session,
     response_body,
     response_headers,
 )
@@ -458,8 +459,8 @@ async def test_image_dispatch(engine_reply, api, case):  # noqa: C901
         return httpx.Response(200, json=engine_reply)
 
     async with (
-        httpx.AsyncClient(transport=httpx.MockTransport(native)) as native_http,
-        httpx.AsyncClient(transport=httpx.MockTransport(engine)) as engine_http,
+        mock_http_session(transport=httpx.MockTransport(native)) as native_http,
+        mock_http_session(transport=httpx.MockTransport(engine)) as engine_http,
     ):
         docling = DoclingClient(settings.docling, native_http)
         servicer = ExtProcServicer(EngineClient(EngineSettings(), engine_http), settings, docling)
@@ -750,7 +751,7 @@ async def test_v3_image_dispatch(  # noqa: C901
             b"\n\ndata: [DONE]\n\n"
         )
     settings = Settings()
-    async with httpx.AsyncClient(transport=httpx.MockTransport(engine)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(engine)) as http:
         docling = DoclingClient(settings.docling)
         servicer = ExtProcServicer(EngineClient(settings.engine, http), settings, docling)
 
@@ -918,7 +919,7 @@ async def test_passthrough_preserves_original_bytes_without_docling(api, version
     def unexpected(_request):
         pytest.fail("passthrough must not call a reader or PII")
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(unexpected)) as http:
         servicer = ExtProcServicer(EngineClient(settings.engine, http), settings, docling=None)
 
         async def requests():
@@ -1032,7 +1033,7 @@ async def test_image_preflight_stops_between_helpers_and_retains_admission(case)
     def unexpected(_request):
         pytest.fail("abandoned preflight must not submit any native job")
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(unexpected)) as http:
         client = DoclingClient(settings, http)
         with patch(
             "agentgateway_extproc.lib.documents.subprocess.run", side_effect=in_flight_helper

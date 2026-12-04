@@ -9,10 +9,11 @@ import ssl
 import time
 from uuid import uuid4
 
-import httpx
+import aiohttp
 from neurwerk_request_segments import ExtractedRequest, TextSegment
 
 from agentgateway_extproc.config.settings import EngineSettings
+from agentgateway_extproc.lib.http import create_session
 from agentgateway_extproc.lib.json_limits import JsonBudgetError, strict_json_loads
 from agentgateway_extproc.lib.pipeline.mcp_sources import SOURCE_PATTERN, source_union
 from agentgateway_extproc.lib.request_segments import extract_request
@@ -44,7 +45,9 @@ def _correlation_id(value: str | None) -> str:
 class EngineClient:
     """Call and strictly validate the PII engine adapter contract."""
 
-    def __init__(self, settings: EngineSettings, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self, settings: EngineSettings, client: aiohttp.ClientSession | None = None
+    ) -> None:
         """Configure the client; an injected client is useful for tests."""
         tls_context: ssl.SSLContext | bool = True
         if client is None:
@@ -63,10 +66,9 @@ class EngineClient:
             tls_context = ssl.create_default_context(cafile=ca_cert)
             tls_context.load_cert_chain(certfile=client_cert, keyfile=client_key)
         self._settings = settings
-        self._client = client or httpx.AsyncClient(
-            base_url=settings.base_url.rstrip("/"),
-            timeout=httpx.Timeout(settings.timeout),
-            verify=tls_context,
+        self._client = client or create_session(
+            settings.timeout,
+            tls=tls_context,
             headers={"content-type": "application/json"},
         )
         self._owns_client = client is None
@@ -74,15 +76,21 @@ class EngineClient:
     async def close(self) -> None:
         """Close the HTTP client when this instance owns it."""
         if self._owns_client:
-            await self._client.aclose()
+            await self._client.close()
 
     async def check_ready(self) -> None:
         """Verify the ready PII Service endpoint through the adapter mTLS path."""
         try:
-            async with asyncio.timeout(self._settings.readiness_timeout):
-                response = await self._client.get("/v2/adapter/ready")
-                response.raise_for_status()
-        except (TimeoutError, httpx.HTTPError) as exc:
+            async with (
+                asyncio.timeout(self._settings.readiness_timeout),
+                self._client.get(
+                    f"{self._settings.base_url.rstrip('/')}/v2/adapter/ready",
+                    allow_redirects=False,
+                ) as response,
+            ):
+                if not 200 <= response.status < 300:
+                    raise EngineUnavailableError
+        except (TimeoutError, aiohttp.ClientError) as exc:
             _logger.debug("PII engine readiness failed error=%s", type(exc).__name__)
             raise EngineUnavailableError from exc
 
@@ -99,20 +107,21 @@ class EngineClient:
         try:
             async with (
                 asyncio.timeout(self._settings.timeout),
-                self._client.stream(
+                self._client.request(
                     "PUT" if record else "POST",
                     f"{self._settings.base_url.rstrip('/')}/v2/adapter/reasoning-receipts",
                     json={"scope": scope, "digests": digests, "policy_version": policy_version},
                     headers={"x-correlation-id": _correlation_id(correlation_id)},
+                    allow_redirects=False,
                 ) as response,
             ):
-                if response.status_code == 204:
+                if response.status == 204:
                     return
-                if not record and response.status_code == 403:
+                if not record and response.status == 403:
                     raise GatewayPolicyError("unverified_reasoning")
-                if response.status_code == 413:
+                if response.status == 413:
                     error = _parse_engine_error(
-                        response.status_code,
+                        response.status,
                         await _read_bounded(response, self._settings.max_response_bytes),
                         correlation_id=correlation_id,
                     )
@@ -123,10 +132,10 @@ class EngineClient:
                     "reasoning receipts failed request_id=%s operation=%s http.status=%d",
                     _correlation_id(correlation_id),
                     "record" if record else "verify",
-                    response.status_code,
+                    response.status,
                 )
                 raise GatewayPolicyError("reasoning_service_unavailable")
-        except (TimeoutError, httpx.HTTPError) as exc:
+        except (TimeoutError, aiohttp.ClientError) as exc:
             _logger.warning(
                 "reasoning receipts failed request_id=%s operation=%s error=%s",
                 _correlation_id(correlation_id),
@@ -167,18 +176,17 @@ class EngineClient:
         try:
             async with (
                 asyncio.timeout(self._settings.timeout),
-                self._client.stream(
+                self._client.request(
                     "POST",
                     f"{self._settings.base_url.rstrip('/')}/v2/adapter/analyze-segments",
                     json=wire,
                     headers={"x-pii-session-key": session_key, "x-correlation-id": correlation_id},
+                    allow_redirects=False,
                 ) as response,
             ):
                 content = await _read_bounded(response, self._settings.max_response_bytes)
-            if not response.is_success:
-                raise _parse_engine_error(
-                    response.status_code, content, correlation_id=correlation_id
-                )
+            if not 200 <= response.status < 300:
+                raise _parse_engine_error(response.status, content, correlation_id=correlation_id)
             try:
                 payload = _parse_reply_json(content)
                 reply = _rebuild_reply(payload, extracted, sources, text_pii_enabled)
@@ -198,7 +206,7 @@ class EngineClient:
             outcome = "invalid_reply"
             exc.correlation_id = correlation_id
             raise
-        except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+        except (TimeoutError, aiohttp.ClientError, ValueError) as exc:
             _logger.warning("PII engine request failed error=%s", type(exc).__name__)
             raise EngineUnavailableError from exc
         finally:
@@ -332,9 +340,9 @@ def _validate_source_reply(
         raise InvalidEngineReplyError
 
 
-async def _read_bounded(response: httpx.Response, limit: int) -> bytes:
+async def _read_bounded(response: aiohttp.ClientResponse, limit: int) -> bytes:
     """Read decoded response chunks without allocating beyond the engine limit."""
-    content_lengths = response.headers.get_list("content-length")
+    content_lengths = response.headers.getall("content-length", [])
     if len(content_lengths) == 1:
         raw_length = content_lengths[0]
         if raw_length.isascii() and raw_length.isdecimal() and int(raw_length) > limit:
@@ -349,7 +357,7 @@ async def _read_bounded(response: httpx.Response, limit: int) -> bytes:
                 )
             )
     content = bytearray()
-    async for chunk in response.aiter_bytes():
+    async for chunk in response.content.iter_chunked(65_536):
         if len(content) + len(chunk) > limit:
             raise InvalidEngineReplyError(
                 limit=LimitDetail(

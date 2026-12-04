@@ -17,7 +17,7 @@ from agentgateway_extproc.lib.documents import DocumentError, Upload, project_do
 from agentgateway_extproc.lib.extraction_diagnostics import log_native_errors
 from agentgateway_extproc.main import main
 
-from .conftest import MODEL_POLICY, body_request, header_request
+from .conftest import MODEL_POLICY, body_request, header_request, mock_http_session
 
 
 @pytest.mark.parametrize("level", [logging.INFO, logging.DEBUG])
@@ -84,7 +84,7 @@ async def test_failed_result_is_rejected_with_correlated_safe_diagnostics(
         yield header_request({"content-type": "application/json"}, policy=policy)
         yield body_request(body, policy=policy)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(native)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(native)) as http:
         docling = DoclingClient(settings.docling, http)
         servicer = ExtProcServicer(engine_client, settings, docling)
         with patch.object(engine_client, "analyze_request", new_callable=AsyncMock) as analyze:

@@ -9,7 +9,7 @@ import ssl
 import threading
 import time
 
-import httpx
+import aiohttp
 
 from agentgateway_extproc.config.settings import DoclingSettings
 from agentgateway_extproc.lib.documents import (
@@ -23,18 +23,48 @@ from agentgateway_extproc.lib.documents import (
     project_document,
 )
 from agentgateway_extproc.lib.extraction_diagnostics import log_native_errors, native_error_metadata
+from agentgateway_extproc.lib.http import create_session
 from agentgateway_extproc.lib.image_inspection import (
     ImageInspectionClient,
     ImageInspectionTimeoutError,
 )
 from agentgateway_extproc.lib.json_limits import strict_json_loads
 from agentgateway_extproc.lib.local_attachments import LocalAttachments
+from agentgateway_extproc.lib.native_admission import (
+    NATIVE_ADMISSION_HEADER,
+    NATIVE_NOT_FORWARDED,
+    SELF_HOSTED_API_PREFIX,
+)
 from agentgateway_extproc.models.engine import EngineAttachmentPart
 
 _STATUSES = {"pending", "started", "success", "partial_success", "failure", "skipped"}
 _ACTIVE = {"pending", "started"}
 _TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_GATEWAY_SUBMISSION_PATH = "/document/file/async"
 _logger = logging.getLogger(__name__)
+
+
+class _SubmissionNotForwardedError(DocumentError):
+    """The trusted gateway confirmed no conversion could have started."""
+
+
+def _http_rejection(response: aiohttp.ClientResponse, *, gateway_submission: bool) -> DocumentError:
+    # The gateway reserves this field and strips it from upstream responses.
+    if (
+        gateway_submission
+        and response.status == 503
+        and response.headers.getall(NATIVE_ADMISSION_HEADER, []) == [NATIVE_NOT_FORWARDED]
+    ):
+        return _SubmissionNotForwardedError(
+            reason="extraction_unavailable",
+            diagnostic="gateway_submission_not_forwarded",
+            http_status=503,
+        )
+    return DocumentError(
+        reason="extraction_unavailable",
+        diagnostic="http_status_rejected",
+        http_status=response.status,
+    )
 
 
 class DoclingClient:
@@ -43,7 +73,7 @@ class DoclingClient:
     def __init__(
         self,
         settings: DoclingSettings,
-        client: httpx.AsyncClient | None = None,
+        client: aiohttp.ClientSession | None = None,
         image_inspection: ImageInspectionClient | None = None,
     ) -> None:
         """Own one verified HTTP client; an injected transport is for local tests."""
@@ -51,12 +81,11 @@ class DoclingClient:
         self._client = client
         self._owns_client = client is None
         if client is None and settings.enabled:
-            self._client = httpx.AsyncClient(
-                verify=ssl.create_default_context(cafile=settings.ca_cert),
-                trust_env=False,
-                follow_redirects=False,
-                timeout=httpx.Timeout(30),
-                limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
+            self._client = create_session(
+                30,
+                tls=ssl.create_default_context(cafile=settings.ca_cert),
+                limit=1,
+                auto_decompress=False,
             )
         self._task: asyncio.Task[dict[int, str]] | None = None
         self._abandoned = threading.Event()
@@ -157,7 +186,7 @@ class DoclingClient:
         if self._task is not None:
             await asyncio.wait({self._task}, timeout=5)
         if self._owns_client and self._client is not None:
-            await self._client.aclose()
+            await self._client.close()
 
     async def _batch(
         self,
@@ -325,10 +354,13 @@ class DoclingClient:
         abandoned: threading.Event,
     ) -> object:
         terminal = False
+        gateway = self.settings.mode == "gateway"
+        poll_path = "/document/status" if gateway else "/v1/status/poll"
+        result_path = "/document/result" if gateway else "/v1/result"
         try:
             value = await self._http(
                 "POST",
-                "/v1/convert/file/async",
+                _GATEWAY_SUBMISSION_PATH if gateway else "/v1/convert/file/async",
                 limit=65_536,
                 upload=upload,
             )
@@ -336,9 +368,12 @@ class DoclingClient:
             while status in _ACTIVE:
                 # The native job is not cancelled by an HTTP/caller timeout.
                 await asyncio.sleep(0.1)
-                value = await self._http("GET", f"/v1/status/poll/{task_id}?wait=2", limit=65_536)
+                value = await self._http("GET", f"{poll_path}/{task_id}?wait=2", limit=65_536)
                 _, status = _task_status(value, task_id)
             terminal = True
+        except _SubmissionNotForwardedError:
+            terminal = True
+            raise
         finally:
             if not terminal:
                 # A lost POST reply or status does not prove native capacity is free.
@@ -352,7 +387,7 @@ class DoclingClient:
         if abandoned.is_set():
             return None
         value = await self._http(
-            "GET", f"/v1/result/{task_id}", limit=self.settings.max_response_bytes
+            "GET", f"{result_path}/{task_id}", limit=self.settings.max_response_bytes
         )
         if (
             not isinstance(value, dict)
@@ -399,53 +434,61 @@ class DoclingClient:
         upload: Upload | None = None,
     ) -> object:
         client = self._client
-        key = self.settings.api_key
-        if client is None or key is None:
+        gateway = self.settings.mode == "gateway"
+        key = self.settings.gateway_api_key if gateway else self.settings.api_key
+        origin = self.settings.gateway_base_url if gateway else self.settings.base_url
+        if client is None or key is None or origin is None:
             raise DocumentError(reason="extraction_unavailable", diagnostic="transport_unavailable")
-        files = None
-        options = None
-        if upload is not None:
-            source_format = "md" if upload.format == "txt" else upload.format
-            extension = "png" if source_format == "img" else source_format
-            mime = "image/png" if source_format == "img" else _MIMES[source_format]
-            files = {"files": (f"upload.{extension}", upload.data, mime)}
-            options = self._options(source_format)
+        credential = key.get_secret_value()
+        auth = {"Authorization": f"Bearer {credential}"} if gateway else {"X-Api-Key": credential}
+        route = SELF_HOSTED_API_PREFIX + path if gateway else path
+        form = self._form(upload) if upload is not None else None
+        gateway_submission = gateway and method == "POST" and path == _GATEWAY_SUBMISSION_PATH
         try:
             async with (
                 asyncio.timeout(30),
-                client.stream(
+                client.request(
                     method,
-                    self.settings.base_url.rstrip("/") + path,
+                    origin.rstrip("/") + route,
                     headers={
-                        "X-Api-Key": key.get_secret_value(),
+                        **auth,
                         "Accept-Encoding": "identity",
                         "Accept-Docling-Document-Version": "1.10.0",
                     },
-                    files=files,
-                    data=options,
-                    follow_redirects=False,
+                    data=form,
+                    expect100=gateway_submission,
+                    allow_redirects=False,
                 ) as response,
             ):
-                if not response.is_success:
-                    raise DocumentError(
-                        reason="extraction_unavailable",
-                        diagnostic="http_status_rejected",
-                        http_status=response.status_code,
+                if not 200 <= response.status < 300:
+                    raise _http_rejection(
+                        response,
+                        gateway_submission=gateway_submission,
                     )
-                if response.headers.get("content-encoding", "identity") != "identity":
+                if response.headers.getall("content-encoding", ["identity"]) != ["identity"]:
                     raise DocumentError(diagnostic="http_encoding_rejected")
                 content = bytearray()
-                async for chunk in response.aiter_bytes():
+                async for chunk in response.content.iter_chunked(65_536):
                     if len(content) + len(chunk) > limit:
                         raise DocumentError(diagnostic="http_response_limit", response_limit=limit)
                     content.extend(chunk)
                 return strict_json_loads(content.decode("utf-8"))
-        except (TimeoutError, httpx.TimeoutException):
+        except TimeoutError:
             raise DocumentError(504, diagnostic="http_timeout") from None
-        except httpx.HTTPError:
+        except aiohttp.ClientError:
             raise DocumentError(reason="extraction_unavailable", diagnostic="http_failed") from None
         except ValueError:
             raise DocumentError(diagnostic="http_json_invalid") from None
+
+    def _form(self, upload: Upload) -> aiohttp.FormData:
+        source_format = "md" if upload.format == "txt" else upload.format
+        extension = "png" if source_format == "img" else source_format
+        mime = "image/png" if source_format == "img" else _MIMES[source_format]
+        form = aiohttp.FormData()
+        for name, value in self._options(source_format).items():
+            form.add_field(name, value)
+        form.add_field("files", upload.data, filename=f"upload.{extension}", content_type=mime)
+        return form
 
     def _options(self, source_format: str) -> dict[str, str]:
         options = {

@@ -28,6 +28,7 @@ from .conftest import (
     add_policy,
     body_request,
     header_request,
+    mock_http_session,
     response_body,
     response_headers,
 )
@@ -910,7 +911,7 @@ async def test_assistant_reasoning_replay_inspects_client_modified_text(
         ]
         return httpx.Response(200, json=reply)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(analyze)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(analyze)) as http:
         client = EngineClient(EngineSettings(base_url="https://engine.example.test"), http)
         replies = []
         await collect(
