@@ -35,6 +35,7 @@ SELF_HOSTED_API_PREFIX = "/self-hosted/api/v1"
 _TASK_ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}"
 _TASK_OPERATIONS = {"document-status", "document-result"}
 _WEBSOCKET_OPERATION = "audio-diarization-stream"
+_OWNER_AWARE_WEBSOCKET_PATH = "/v1/diarization/gateway/stream"
 _JSON_LIMIT = 1_048_576
 _OPERATIONS = {
     "audio-transcriptions": (
@@ -297,7 +298,10 @@ def _validate_request_line(
     model = admission.destination_id.removeprefix("self-hosted/")
     public = SELF_HOSTED_API_PREFIX + public.format(model=model)
     native = native.format(model=model)
-    path_pattern = rf"(?:{re.escape(public)}|{re.escape(native)})"
+    paths = [public, native]
+    if admission.operation_id == _WEBSOCKET_OPERATION:
+        paths.append(_OWNER_AWARE_WEBSOCKET_PATH)
+    path_pattern = "(?:" + "|".join(re.escape(path) for path in paths) + ")"
     if admission.operation_id in _TASK_OPERATIONS:
         path_pattern += _TASK_ID
     path = headers.get(":path", "")
@@ -308,7 +312,7 @@ def _validate_request_line(
 
 
 def _validate_websocket(headers: dict[str, str]) -> None:
-    # The gateway has already bound the handshake to the one managed application principal.
+    # The gateway has already authorized the principal for this handshake.
     tokens = {part.strip().lower() for part in headers.get("connection", "").split(",")}
     if (
         headers.get("upgrade", "").lower() != "websocket"

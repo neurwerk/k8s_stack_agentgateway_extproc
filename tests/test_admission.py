@@ -330,6 +330,9 @@ async def test_envelope_is_locked_including_binding_and_permissions(
         ("ok", None, None, "audio-speech-timestamps"),
         ("model-in-vad", None, 400, "audio-speech-timestamps"),
         ("ok", None, None, "audio-diarization-stream"),
+        ("legacy-stream", None, None, "audio-diarization-stream"),
+        ("owner-aware-stream", None, None, "audio-diarization-stream"),
+        ("owner-aware-query", None, 403, "audio-diarization-stream"),
         ("no-upgrade", None, 400, "audio-diarization-stream"),
         ("ner-german", None, None, "ner-predict"),
         ("ner-english", None, None, "ner-predict"),
@@ -409,6 +412,12 @@ async def test_selection_outside_binding_or_grant_never_reaches_analysis(  # noq
         "ner-predict": ("POST", f"/self-hosted/api/v1/models/{path_owner}:predict"),
         "ner-extract": ("POST", f"/self-hosted/api/v1/models/{owner}:extract"),
     }[operation]
+    if operation == "audio-diarization-stream":
+        path = {
+            "legacy-stream": "/v1/diarization/stream",
+            "owner-aware-stream": "/v1/diarization/gateway/stream",
+            "owner-aware-query": "/v1/diarization/gateway/stream?unexpected=1",
+        }.get(model, path)
     multipart = "multipart/form-data; boundary=example-boundary"
     content_type = (
         "application/json"

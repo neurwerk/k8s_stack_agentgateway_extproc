@@ -5,23 +5,24 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from threading import Event
 
 import grpc
 import grpc.aio
 
 from agentgateway_extproc.config.settings import MEBIBYTE, NativeSettings, Settings
 from agentgateway_extproc.gen import ext_proc_pb2_grpc
-from agentgateway_extproc.lib.native_admission import NATIVE_ADMISSION, NATIVE_PROOF
+from agentgateway_extproc.lib.native_admission import NATIVE_ADMISSION, NATIVE_PROOF, NativeRequest
 from agentgateway_extproc.main import create_grpc_server
 
 from .conftest import body_request, header_request
 
 
 async def test_aio_server_receives_processing_message_above_four_mibibytes(
-    engine_client, caplog
+    engine_client, caplog, monkeypatch
 ) -> None:
     settings = Settings(
-        grpc_maximum_concurrent_rpcs=2,
+        grpc_maximum_concurrent_rpcs=4,
         grpc_max_receive_message_bytes=56 * MEBIBYTE + 65_536,
         native=NativeSettings(enabled=True),
     )
@@ -41,12 +42,14 @@ async def test_aio_server_receives_processing_message_above_four_mibibytes(
         if large:
             yield body_request(b"x" * (4 * 1_048_576 + 1), end_of_stream=False)
 
-    async def native_requests(path, payload=None, *, operation="document-source"):
+    async def native_requests(
+        path, payload=None, *, operation="document-source", request_id="large-native-upload"
+    ):
         whisper = operation == "audio-transcriptions"
         destination = "self-hosted/stt-general" if whisper else "self-hosted/docling-standard"
         metadata = {
             "contract_version": 1,
-            "request_id": "large-native-upload",
+            "request_id": request_id,
             "principal_id": "app-principal",
             "binding_id": "self-hosted",
             "destination_id": destination,
@@ -92,12 +95,12 @@ async def test_aio_server_receives_processing_message_above_four_mibibytes(
         assert "request_id=stream-open-id" in caplog.text
         assert await mismatched.read() is grpc.aio.EOF
         await mismatched.done_writing()
-        first_active, second_active = stub.Process(), stub.Process()
-        await asyncio.gather(
-            first_active.write(header_request()), second_active.write(header_request())
+        active = [stub.Process() for _ in range(settings.grpc_maximum_concurrent_rpcs)]
+        await asyncio.gather(*(call.write(header_request()) for call in active))
+        assert all(
+            reply.HasField("request_headers")
+            for reply in await asyncio.gather(*(call.read() for call in active))
         )
-        first_ack, second_ack = await asyncio.gather(first_active.read(), second_active.read())
-        assert first_ack.HasField("request_headers") and second_ack.HasField("request_headers")
         busy = stub.Process(metadata=(("x-request-id", "overload-request"),))
         # No ProcessingRequest is sent: stream-open metadata must suffice for app admission.
         overload = await asyncio.wait_for(busy.read(), timeout=5)
@@ -154,9 +157,9 @@ async def test_aio_server_receives_processing_message_above_four_mibibytes(
         ]
         assert await invalid.read() is grpc.aio.EOF
         await invalid.done_writing()
-        first_active.cancel()
-        second_active.cancel()
-        await asyncio.gather(first_active.code(), second_active.code())
+        for call in active:
+            call.cancel()
+        await asyncio.gather(*(call.code() for call in active))
         # Cancellation must release admission without restarting the process.
         admitted = False
         for _ in range(50):
@@ -184,28 +187,7 @@ async def test_aio_server_receives_processing_message_above_four_mibibytes(
         assert NATIVE_PROOF in document[-1].dynamic_metadata.fields
         assert not document[-1].request_body.response.HasField("body_mutation")
         del token, source, payload
-        audio = (
-            b'--example\r\nContent-Disposition: form-data; name="file"; filename="example.wav"'
-            b"\r\n\r\n"
-            + b"x" * (5 * MEBIBYTE)
-            + b'\r\n--example\r\nContent-Disposition: form-data; name="model"\r\n\r\n'
-        )
-        audio_replies = [
-            reply
-            async for reply in stub.Process(
-                native_requests(
-                    "/v1/audio/transcriptions",
-                    audio + b"self-hosted/stt-general\r\n--example--\r\n",
-                    operation="audio-transcriptions",
-                ),
-                metadata=metadata,
-            )
-        ]
-        assert len(audio_replies) == 2
-        assert NATIVE_PROOF in audio_replies[-1].dynamic_metadata.fields
-        assert audio_replies[-1].request_body.response.body_mutation.body == (
-            audio + b"different/native-stt\r\n--example--\r\n"
-        )
+        await _exercise_whisper_overlap(stub, native_requests, monkeypatch)
 
         upload = stub.Process(metadata=metadata, timeout=5)
         upload_messages = native_requests("/v1/convert/source", b"")
@@ -248,3 +230,135 @@ async def test_aio_server_receives_processing_message_above_four_mibibytes(
 
     assert responses[0].HasField("request_headers")
     assert responses[-1].immediate_response.status.code == 400
+
+
+_WHISPER_PATH = "/v1/audio/transcriptions"
+_WHISPER_OPERATION = "audio-transcriptions"
+
+
+async def _expect_native_busy(stub, native_requests, path, operation, request_id):
+    replies = [
+        reply
+        async for reply in stub.Process(
+            native_requests(path, b"", operation=operation, request_id=request_id),
+            metadata=(("x-request-id", request_id),),
+            timeout=5,
+        )
+    ]
+    assert len(replies) == 1
+    response = replies[0]
+    assert response.immediate_response.status.code == 503
+    assert NATIVE_PROOF not in response.dynamic_metadata.fields
+    assert any(
+        header.header.key == "x-neurwerk-native-admission"
+        and header.header.value == "not-forwarded"
+        for header in response.immediate_response.headers.set_headers
+    )
+
+
+async def _check_released_whisper_unit(stub, native_requests):
+    for _ in range(50):
+        recovered = stub.Process(metadata=(("x-request-id", "recovered"),), timeout=5)
+        messages = native_requests(
+            _WHISPER_PATH, b"", operation=_WHISPER_OPERATION, request_id="recovered"
+        )
+        await recovered.write(await anext(messages))
+        await messages.aclose()
+        ack = await recovered.read()
+        try:
+            if ack.HasField("request_headers"):
+                # The new request took just the cancelled request's unit.
+                await _expect_native_busy(
+                    stub, native_requests, _WHISPER_PATH, _WHISPER_OPERATION, "still-busy"
+                )
+                return
+            assert ack.immediate_response.status.code == 503
+        finally:
+            recovered.cancel()
+            await recovered.code()
+        await asyncio.sleep(0.01)
+    raise AssertionError("cancelled validator did not release its unit")
+
+
+async def _start_whisper_uploads(calls, messages):
+    for call, stream in zip(calls, messages, strict=True):
+        await call.write(await anext(stream))
+    for ack in await asyncio.gather(*(call.read() for call in calls)):
+        assert ack.HasField("request_headers")
+        assert NATIVE_PROOF not in ack.dynamic_metadata.fields
+    for call, stream in zip(calls, messages, strict=True):
+        await call.write(await anext(stream))
+        await call.done_writing()
+
+
+async def _exercise_whisper_overlap(stub, native_requests, monkeypatch):
+    prefix = (
+        b'--example\r\nContent-Disposition: form-data; name="file"; filename="example.wav"\r\n\r\n'
+        + b"x" * (25 * MEBIBYTE)
+        + b'\r\n--example\r\nContent-Disposition: form-data; name="model"\r\n\r\n'
+        + b'self-hosted/stt-general\r\n--example\r\nContent-Disposition: form-data; name="prompt"'
+        + b"\r\n\r\n"
+    )
+    ending = b"\r\n--example--\r\n"
+    audio = prefix + b"p" * (26 * MEBIBYTE - len(prefix) - len(ending)) + ending
+    del prefix
+    validate_body = NativeRequest.validate_body
+    gates = {}
+
+    def finish_validation(native, body):
+        replacement = validate_body(native, body)
+        if native.admission.request_id in gates:
+            validated, finish = gates[native.admission.request_id]
+            validated.set()
+            assert finish.wait(10)
+        return replacement
+
+    monkeypatch.setattr(NativeRequest, "validate_body", finish_validation)
+    for cancel_first in (False, True):
+        ids = [f"overlap-{int(cancel_first)}-{slot}" for slot in (1, 2)]
+        gates.update({request_id: (Event(), Event()) for request_id in ids})
+        calls = [
+            stub.Process(metadata=(("x-request-id", request_id),), timeout=10) for request_id in ids
+        ]
+        messages = [
+            native_requests(
+                _WHISPER_PATH, audio, operation=_WHISPER_OPERATION, request_id=request_id
+            )
+            for request_id in ids
+        ]
+        try:
+            await _start_whisper_uploads(calls, messages)
+            assert all(
+                await asyncio.gather(
+                    *(asyncio.to_thread(gates[request_id][0].wait, 5) for request_id in ids)
+                )
+            )
+            if cancel_first:
+                calls[0].cancel()
+                assert await calls[0].code() == grpc.StatusCode.CANCELLED
+            await _expect_native_busy(
+                stub, native_requests, _WHISPER_PATH, _WHISPER_OPERATION, "third-whisper"
+            )
+            await _expect_native_busy(
+                stub, native_requests, "/v1/convert/source", "document-source", "blocked-docling"
+            )
+            if cancel_first:
+                gates[ids[0]][1].set()
+                await _check_released_whisper_unit(stub, native_requests)
+            for request_id in ids:
+                gates[request_id][1].set()
+            for call, request_id in zip(
+                calls[int(cancel_first) :], ids[int(cancel_first) :], strict=True
+            ):
+                reply = await call.read()
+                proof = reply.dynamic_metadata.fields[NATIVE_PROOF].struct_value
+                assert proof.fields["request_id"].string_value == request_id
+                assert reply.request_body.response.body_mutation.body == audio.replace(
+                    b"self-hosted/stt-general", b"different/native-stt", 1
+                )
+                assert await call.read() is grpc.aio.EOF
+        finally:
+            for request_id in ids:
+                gates[request_id][1].set()
+            for stream in messages:
+                await stream.aclose()
