@@ -11,6 +11,7 @@ import re
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
 from dataclasses import dataclass
+from functools import partial
 from typing import NoReturn, Protocol, cast, override
 from uuid import uuid4
 
@@ -91,7 +92,7 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
         self._preferences_client = preferences_client
         self._active = 0
         self._buffered_bytes = 0
-        self._native_active = False
+        self._native_body_units = 0
 
     @override
     async def Process(
@@ -151,7 +152,7 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
         correlation_id: str | None,
     ) -> AsyncGenerator[ext_proc_pb2.ProcessingResponse, None]:
         active_streams.inc()
-        acquired = False
+        reserved = 0
         worker: asyncio.Task[bytes | None] | None = None
         try:
             native = NativeRequest.from_headers(first, correlation_id, self._settings.native)
@@ -166,15 +167,26 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
                 headers.dynamic_metadata.update({NATIVE_PROOF: native.admission.proof()})
                 yield headers
                 return
-            if self._native_active:
+            # Use the verified wire ceiling, even when Content-Length is absent.
+            # Two Whisper uploads fit within the Pod's native body budget.
+            units = (
+                1
+                if native.admission.operation_id == "audio-transcriptions"
+                and 2 * native.admission.max_request_bytes
+                <= self._settings.native.max_request_bytes
+                else 2
+            )
+            if self._native_body_units + units > 2:
                 yield _overloaded(correlation_id, native_not_forwarded=True)
                 return
-            self._native_active = acquired = True
+            self._native_body_units += units
+            reserved = units
             yield headers
             body = await _native_body(
                 admission, request_iterator, native.admission.max_request_bytes
             )
             worker = asyncio.create_task(asyncio.to_thread(native.validate_body, body))
+            del body
             replacement = await asyncio.shield(worker)
             yield _native_body_response(native, replacement)
         except NativeRequestError as exc:
@@ -190,18 +202,18 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
                 '"message":"Native processing failed"}}',
             )
         finally:
-            if acquired:
+            if reserved:
                 if worker is not None and not worker.done():
                     # The client may leave while the validator still owns the payload.
-                    worker.add_done_callback(self._native_finished)
+                    worker.add_done_callback(partial(self._native_finished, units=reserved))
                 else:
-                    self._native_active = False
+                    self._native_body_units -= reserved
             active_streams.dec()
 
-    def _native_finished(self, worker: asyncio.Task[bytes | None]) -> None:
+    def _native_finished(self, worker: asyncio.Task[bytes | None], *, units: int) -> None:
         if not worker.cancelled():
             worker.exception()
-        self._native_active = False
+        self._native_body_units -= units
 
     def _reserve_body(self, request: ext_proc_pb2.ProcessingRequest) -> int | None:
         size = len(request.request_body.body) if request.HasField("request_body") else 0
