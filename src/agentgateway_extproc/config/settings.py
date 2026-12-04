@@ -17,8 +17,8 @@ MAX_UPLOAD_REQUEST_BYTES = 64 * MEBIBYTE
 MAX_GRPC_RECEIVE_MESSAGE_BYTES = 65 * MEBIBYTE + 65_536
 MAX_ENGINE_TIMEOUT_SECONDS = 615.0
 NATIVE_WIRE_BYTES = 56 * MEBIBYTE
-WHISPER_WIRE_BYTES = 26 * MEBIBYTE
-WHISPER_FILE_BYTES = 25 * MEBIBYTE
+NATIVE_AUDIO_WIRE_BYTES = 26 * MEBIBYTE
+NATIVE_AUDIO_FILE_BYTES = 25 * MEBIBYTE
 DOCLING_FILE_BYTES = 20 * MEBIBYTE
 DOCLING_TOTAL_FILE_BYTES = 40 * MEBIBYTE
 
@@ -88,8 +88,12 @@ class NativeSettings(BaseModel):
 
     enabled: bool = False
     max_request_bytes: int = Field(default=NATIVE_WIRE_BYTES, ge=1, le=NATIVE_WIRE_BYTES)
-    whisper_max_request_bytes: int = Field(default=WHISPER_WIRE_BYTES, ge=1, le=WHISPER_WIRE_BYTES)
-    whisper_max_file_bytes: int = Field(default=WHISPER_FILE_BYTES, ge=1, le=WHISPER_FILE_BYTES)
+    whisper_max_request_bytes: int = Field(
+        default=NATIVE_AUDIO_WIRE_BYTES, ge=1, le=NATIVE_AUDIO_WIRE_BYTES
+    )
+    whisper_max_file_bytes: int = Field(
+        default=NATIVE_AUDIO_FILE_BYTES, ge=1, le=NATIVE_AUDIO_FILE_BYTES
+    )
 
 
 class ImageInspectionSettings(BaseModel):

@@ -322,9 +322,26 @@ async def test_envelope_is_locked_including_binding_and_permissions(
         ("file-limit", None, 413, "document-source"),
         ("total-limit", None, 413, "document-source"),
         ("invalid-base64", None, 400, "document-source"),
+        ("ok", None, None, "audio-speech"),
+        ("native-model", None, 400, "audio-speech"),
+        ("duplicate", None, 400, "audio-speech"),
+        ("ok", None, None, "audio-voices"),
+        ("no-grant", ["llm:invoke", "model:other:invoke"], 403, "audio-voices"),
+        ("ok", None, None, "audio-speech-timestamps"),
+        ("model-in-vad", None, 400, "audio-speech-timestamps"),
+        ("ok", None, None, "audio-diarization-stream"),
+        ("no-upgrade", None, 400, "audio-diarization-stream"),
+        ("ner-german", None, None, "ner-predict"),
+        ("ner-english", None, None, "ner-predict"),
+        ("ner-multilingual", None, 403, "ner-predict"),
+        ("wrong-path", None, 403, "ner-predict"),
+        ("ner-german", None, None, "ner-extract"),
+        ("ner-english", None, None, "ner-extract"),
+        ("ner-multilingual", None, None, "ner-extract"),
+        ("labels", None, 400, "ner-extract"),
     ],
 )
-async def test_selection_outside_binding_or_grant_never_reaches_analysis(
+async def test_selection_outside_binding_or_grant_never_reaches_analysis(  # noqa: C901
     admission, engine_client, model, permissions, status, operation
 ):
     if operation is None:
@@ -342,7 +359,22 @@ async def test_selection_outside_binding_or_grant_never_reaches_analysis(
         return
 
     whisper = operation == "audio-transcriptions"
-    destination = "self-hosted/stt-general" if whisper else "self-hosted/docling-standard"
+    vad = operation == "audio-speech-timestamps"
+    document = operation.startswith("document-")
+    owner = {
+        "audio-transcriptions": "stt-general",
+        "audio-speech": "tts-german",
+        "audio-voices": "tts-german",
+        "audio-speech-timestamps": "vad-general",
+        "audio-diarization-stream": "diarization-general",
+    }.get(
+        operation,
+        "docling-standard" if document else model if model.startswith("ner-") else "ner-german",
+    )
+    destination = f"self-hosted/{owner}"
+    request_limit, file_limit, total_limit = (
+        (26, 25, 25) if whisper or vad else (56, 20, 40) if document else (1, 1, 1)
+    )
     metadata = {
         "contract_version": 1,
         "request_id": "native-request",
@@ -352,11 +384,16 @@ async def test_selection_outside_binding_or_grant_never_reaches_analysis(
         "operation_id": operation,
         "policy_revision": "example-revision",
         "permissions": permissions or ["llm:invoke", f"model:{destination}:invoke"],
-        "upstream_model": "different/native-stt" if whisper else None,
-        "max_request_bytes": (26 if whisper else 56) * MEBIBYTE,
-        "max_file_bytes": (25 if whisper else 20) * MEBIBYTE,
-        "max_total_file_bytes": (25 if whisper else 40) * MEBIBYTE,
+        "upstream_model": {
+            "audio-transcriptions": "different/native-stt",
+            "audio-speech": "tts-german",
+            "audio-voices": "tts-german",
+        }.get(operation, None if document else ""),
+        "max_request_bytes": request_limit * MEBIBYTE,
+        "max_file_bytes": file_limit * MEBIBYTE,
+        "max_total_file_bytes": total_limit * MEBIBYTE,
     }
+    path_owner = "ner-english" if model == "wrong-path" else owner
     method, path = {
         "audio-transcriptions": ("POST", "/self-hosted/api/v1/audio/transcriptions?example=1"),
         "document-file": ("POST", "/self-hosted/api/v1/document/file"),
@@ -365,9 +402,19 @@ async def test_selection_outside_binding_or_grant_never_reaches_analysis(
         "document-source-async": ("POST", "/self-hosted/api/v1/document/source/async"),
         "document-status": ("GET", "/self-hosted/api/v1/document/status/safe-job?wait=1"),
         "document-result": ("GET", "/v1/result/safe-job"),
+        "audio-speech": ("POST", "/self-hosted/api/v1/audio/speech"),
+        "audio-voices": ("GET", "/self-hosted/api/v1/audio/voices"),
+        "audio-speech-timestamps": ("POST", "/v1/audio/speech/timestamps"),
+        "audio-diarization-stream": ("GET", "/self-hosted/api/v1/audio/diarization/stream"),
+        "ner-predict": ("POST", f"/self-hosted/api/v1/models/{path_owner}:predict"),
+        "ner-extract": ("POST", f"/self-hosted/api/v1/models/{owner}:extract"),
     }[operation]
     multipart = "multipart/form-data; boundary=example-boundary"
-    content_type = "application/json" if operation.startswith("document-source") else multipart
+    content_type = (
+        "application/json"
+        if operation.startswith(("document-source", "ner-")) or operation == "audio-speech"
+        else multipart
+    )
     expected_body = b""
     payload = b""
     if whisper:
@@ -390,6 +437,35 @@ async def test_selection_outside_binding_or_grant_never_reaches_analysis(
         }.get(model, canonical_field)
         payload = prefix + field + suffix
         expected_body = prefix + model_header + b"different/native-stt\r\n" + suffix
+    elif vad:
+        payload = (
+            b'--example-boundary\r\nContent-Disposition: form-data; name="file"; filename="a.wav"'
+            b"\r\n\r\nRIFF\x00WAVE\r\n"
+        )
+        if model == "model-in-vad":
+            payload += (
+                b'--example-boundary\r\nContent-Disposition: form-data; name="model"'
+                b"\r\n\r\nself-hosted/vad-general\r\n"
+            )
+        payload += b"--example-boundary--\r\n"
+    elif operation == "audio-speech":
+        payload = (
+            b' { "input": "self-hosted/tts-german", "model" : "self-hosted/tts-german",'
+            b' "speed":1.125, "response_format":"wav" }\n'
+        )
+        expected_body = payload.replace(
+            b'"model" : "self-hosted/tts-german"', b'"model" : "tts-german"'
+        )
+        payload = {
+            "native-model": expected_body,
+            "duplicate": b'{"model":"self-hosted/tts-german","model":"self-hosted/tts-german"}',
+        }.get(model, payload)
+    elif operation == "ner-predict":
+        payload = b'{"instances":["Example"]}'
+    elif operation == "ner-extract":
+        payload = (
+            b'{"text":"Example","labels":["extra"]}' if model == "labels" else b'{"text":"Example"}'
+        )
     elif method == "POST":
         sizes = {
             "file-limit": (20 * MEBIBYTE + 1,),
@@ -423,6 +499,13 @@ async def test_selection_outside_binding_or_grant_never_reaches_analysis(
         "content-type": content_type,
         "content-length": str(len(payload)),
     }
+    if operation == "audio-diarization-stream" and model != "no-upgrade":
+        request_headers |= {
+            "upgrade": "websocket",
+            "connection": "keep-alive, Upgrade",
+            "sec-websocket-version": "13",
+            "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+        }
     initial = header_request(request_headers, end_of_stream=method == "GET", policy=None)
     messages = [initial, body_request(payload, policy=None)] if method == "POST" else [initial]
     for message in messages:
@@ -466,7 +549,7 @@ async def test_selection_outside_binding_or_grant_never_reaches_analysis(
     }
     assert method == "GET" or NATIVE_PROOF not in replies[0].dynamic_metadata.fields
     mutation = replies[-1].request_body.response
-    if whisper:
+    if expected_body:
         assert mutation.body_mutation.body == expected_body
         assert [
             (item.header.key, item.header.value) for item in mutation.header_mutation.set_headers

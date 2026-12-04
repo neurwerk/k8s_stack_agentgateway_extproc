@@ -1,12 +1,13 @@
-"""Request-only admission for fixed Whisper and Docling routes."""
+"""Request-only admission for fixed self-hosted runtimes."""
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import dataclass
 from email.message import Message
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 from google.protobuf.json_format import MessageToDict
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -17,6 +18,8 @@ from python_multipart.multipart import parse_options_header
 from agentgateway_extproc.config.settings import (
     DOCLING_FILE_BYTES,
     DOCLING_TOTAL_FILE_BYTES,
+    NATIVE_AUDIO_FILE_BYTES,
+    NATIVE_AUDIO_WIRE_BYTES,
     NativeSettings,
 )
 from agentgateway_extproc.gen import ext_proc_pb2
@@ -30,6 +33,9 @@ WHISPER_DESTINATION = "self-hosted/stt-general"
 DOCLING_DESTINATION = "self-hosted/docling-standard"
 SELF_HOSTED_API_PREFIX = "/self-hosted/api/v1"
 _TASK_ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}"
+_TASK_OPERATIONS = {"document-status", "document-result"}
+_WEBSOCKET_OPERATION = "audio-diarization-stream"
+_JSON_LIMIT = 1_048_576
 _OPERATIONS = {
     "audio-transcriptions": (
         "POST",
@@ -53,13 +59,56 @@ _OPERATIONS = {
     ),
     "document-status": ("GET", "/document/status/", "/v1/status/poll/", b""),
     "document-result": ("GET", "/document/result/", "/v1/result/", b""),
+    "audio-speech": ("POST", "/audio/speech", "/v1/audio/speech", b"application/json"),
+    "audio-voices": ("GET", "/audio/voices", "/v1/audio/voices", b""),
+    "audio-speech-timestamps": (
+        "POST",
+        "/audio/speech/timestamps",
+        "/v1/audio/speech/timestamps",
+        b"multipart/form-data",
+    ),
+    _WEBSOCKET_OPERATION: ("GET", "/audio/diarization/stream", "/v1/diarization/stream", b""),
+    "ner-predict": (
+        "POST",
+        "/models/{model}:predict",
+        "/v1/models/{model}:predict",
+        b"application/json",
+    ),
+    "ner-extract": ("POST", "/models/{model}:extract", "/extract", b"application/json"),
 }
-_REQUIRED_HEADERS = {":method", ":path", "content-type", "content-length", "content-encoding"}
+_FIXED_RUNTIME_DESTINATIONS = {
+    "audio-speech": {"self-hosted/tts-german"},
+    "audio-voices": {"self-hosted/tts-german"},
+    "audio-speech-timestamps": {"self-hosted/vad-general"},
+    _WEBSOCKET_OPERATION: {"self-hosted/diarization-general"},
+    "ner-predict": {"self-hosted/ner-german", "self-hosted/ner-english"},
+    "ner-extract": {
+        "self-hosted/ner-german",
+        "self-hosted/ner-english",
+        "self-hosted/ner-multilingual",
+    },
+}
+_REQUIRED_HEADERS = {
+    ":method",
+    ":path",
+    "content-type",
+    "content-length",
+    "content-encoding",
+    "upgrade",
+    "transfer-encoding",
+}
+_WEBSOCKET_HEADERS = {
+    "connection",
+    "sec-websocket-key",
+    "sec-websocket-version",
+    "sec-websocket-protocol",
+}
 _BOUNDARY = re.compile(rb"[0-9A-Za-z'()+_,./:=? -]{1,70}")
 _BASE64 = re.compile(r"[A-Za-z0-9+/]++={0,2}")
 _MULTIPART_LOG = logging.Logger(__name__ + ".multipart")
 _MULTIPART_LOG.disabled = True
 _Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9_:@./-]{1,256}$")]
+_UpstreamModel = Annotated[str, Field(pattern=r"^[A-Za-z0-9_:@./-]{0,256}$")]
 _ByteCount = Annotated[int, Field(ge=0)]
 
 
@@ -81,11 +130,11 @@ class NativeAdmission(BaseModel):
     request_id: _Identifier
     principal_id: _Identifier
     binding_id: Literal["self-hosted"]
-    destination_id: Literal["self-hosted/stt-general", "self-hosted/docling-standard"]
+    destination_id: _Identifier
     operation_id: _Identifier
     permissions: list[str] = Field(min_length=2, max_length=2)
     policy_revision: _Identifier
-    upstream_model: _Identifier | None
+    upstream_model: _UpstreamModel | None
     max_request_bytes: _ByteCount
     max_file_bytes: _ByteCount
     max_total_file_bytes: _ByteCount
@@ -128,28 +177,46 @@ class NativeAdmission(BaseModel):
             f"model:{self.destination_id}:invoke",
         }:
             raise NativeRequestError(403)
-        whisper = self.operation_id == "audio-transcriptions"
         if not settings.enabled or self.operation_id not in _OPERATIONS:
             raise NativeRequestError(403)
-        if whisper:
+        if self.operation_id in {"audio-transcriptions", "audio-speech-timestamps"}:
+            whisper = self.operation_id == "audio-transcriptions"
+            wire_limit = settings.whisper_max_request_bytes if whisper else NATIVE_AUDIO_WIRE_BYTES
+            file_limit = settings.whisper_max_file_bytes if whisper else NATIVE_AUDIO_FILE_BYTES
             if (
-                self.destination_id != WHISPER_DESTINATION
-                or self.upstream_model is None
-                or not 0
-                < self.max_file_bytes
-                <= self.max_total_file_bytes
-                <= settings.whisper_max_file_bytes
+                self.destination_id
+                != (WHISPER_DESTINATION if whisper else "self-hosted/vad-general")
+                or bool(self.upstream_model) != whisper
+                or not 0 < self.max_file_bytes <= self.max_total_file_bytes <= file_limit
                 or not self.max_total_file_bytes
                 <= self.max_request_bytes
-                <= min(settings.max_request_bytes, settings.whisper_max_request_bytes)
+                <= min(settings.max_request_bytes, wire_limit)
             ):
                 raise NativeRequestError(403)
-        elif (
+        elif self.operation_id.startswith("document-"):
+            self._validate_document_limits(settings)
+        else:
+            self._validate_fixed_runtime(settings)
+
+    def _validate_document_limits(self, settings: NativeSettings) -> None:
+        if (
             self.destination_id != DOCLING_DESTINATION
             or self.upstream_model is not None
             or not 0 < self.max_file_bytes <= min(DOCLING_FILE_BYTES, self.max_total_file_bytes)
             or not 0 < self.max_total_file_bytes <= DOCLING_TOTAL_FILE_BYTES
             or not 0 < self.max_request_bytes <= settings.max_request_bytes
+        ):
+            raise NativeRequestError(403)
+
+    def _validate_fixed_runtime(self, settings: NativeSettings) -> None:
+        if (
+            self.destination_id not in _FIXED_RUNTIME_DESTINATIONS[self.operation_id]
+            or not 0 < self.max_request_bytes <= min(settings.max_request_bytes, _JSON_LIMIT)
+            or not 0 <= self.max_file_bytes <= self.max_total_file_bytes <= self.max_request_bytes
+        ):
+            raise NativeRequestError(403)
+        if self.operation_id != "audio-voices" and (
+            bool(self.upstream_model) != (self.operation_id == "audio-speech")
         ):
             raise NativeRequestError(403)
 
@@ -175,24 +242,21 @@ class NativeRequest:
             raise NativeRequestError(403)
         admission = NativeAdmission.from_metadata(request)
         admission.validate_route(request_id, settings)
-        headers = _request_headers(request)
+        websocket = admission.operation_id == _WEBSOCKET_OPERATION
+        headers = _request_headers(request, websocket=websocket)
         method, public_path, native_path, media_type = _OPERATIONS[admission.operation_id]
-        path_pattern = (
-            rf"(?:{re.escape(SELF_HOSTED_API_PREFIX + public_path)}|{re.escape(native_path)})"
-        )
-        if method == "GET":
-            path_pattern += _TASK_ID
-        if headers.get(":method") != method or not re.fullmatch(
-            path_pattern, headers.get(":path", "").partition("?")[0]
-        ):
-            raise NativeRequestError(403)
+        _validate_request_line(headers, admission, method, public_path, native_path)
         content_length = _content_length(headers, admission.max_request_bytes)
         if request.request_headers.end_of_stream != (method == "GET"):
             raise NativeRequestError()
         if headers.get("content-encoding", "identity").lower() != "identity":
             raise NativeRequestError(415)
         if not media_type:
-            if content_length:
+            if content_length or "transfer-encoding" in headers:
+                raise NativeRequestError()
+            if websocket:
+                _validate_websocket(headers)
+            elif "upgrade" in headers:
                 raise NativeRequestError()
             return cls(admission, content_length, media_type)
         content_type, options = _options(headers.get("content-type", ""), "content-type")
@@ -206,25 +270,54 @@ class NativeRequest:
         return cls(admission, content_length, media_type, boundary)
 
     def validate_body(self, body: bytes) -> bytes | None:
-        """Validate the complete payload, rewriting only the Whisper model span."""
+        """Validate the complete payload and rewrite only its native model selector."""
         if self.content_length is not None and len(body) != self.content_length:
             raise NativeRequestError()
         if self.media_type == b"application/json":
-            _validate_sources(body, self.admission)
-            return None
+            return _validate_json_body(body, self.admission)
         return _MultipartUpload(self.admission).validate(body, self.boundary)
 
 
-def _request_headers(request: ext_proc_pb2.ProcessingRequest) -> dict[str, str]:
+def _request_headers(request: ext_proc_pb2.ProcessingRequest, *, websocket: bool) -> dict[str, str]:
     headers: dict[str, str] = {}
+    required = _REQUIRED_HEADERS | _WEBSOCKET_HEADERS if websocket else _REQUIRED_HEADERS
     for header in request.request_headers.headers.headers:
         name = header.key.lower()
-        if name not in _REQUIRED_HEADERS:
+        if name not in required:
             continue
         if name in headers:
             raise NativeRequestError()
         headers[name] = header.raw_value.decode("latin-1") if header.raw_value else header.value
     return headers
+
+
+def _validate_request_line(
+    headers: dict[str, str], admission: NativeAdmission, method: str, public: str, native: str
+) -> None:
+    model = admission.destination_id.removeprefix("self-hosted/")
+    public = SELF_HOSTED_API_PREFIX + public.format(model=model)
+    native = native.format(model=model)
+    path_pattern = rf"(?:{re.escape(public)}|{re.escape(native)})"
+    if admission.operation_id in _TASK_OPERATIONS:
+        path_pattern += _TASK_ID
+    path = headers.get(":path", "")
+    if admission.operation_id != _WEBSOCKET_OPERATION:
+        path = path.partition("?")[0]
+    if headers.get(":method") != method or not re.fullmatch(path_pattern, path):
+        raise NativeRequestError(403)
+
+
+def _validate_websocket(headers: dict[str, str]) -> None:
+    # The gateway has already bound the handshake to the one managed application principal.
+    tokens = {part.strip().lower() for part in headers.get("connection", "").split(",")}
+    if (
+        headers.get("upgrade", "").lower() != "websocket"
+        or "upgrade" not in tokens
+        or headers.get("sec-websocket-version") != "13"
+        or re.fullmatch(r"[A-Za-z0-9+/]{22}==", headers.get("sec-websocket-key", "")) is None
+        or "sec-websocket-protocol" in headers
+    ):
+        raise NativeRequestError()
 
 
 def _content_length(headers: dict[str, str], limit: int) -> int | None:
@@ -252,12 +345,66 @@ def _options(value: str, header: str) -> tuple[bytes, dict[bytes, bytes]]:
     return parse_options_header(value)
 
 
-def _validate_sources(body: bytes, admission: NativeAdmission) -> None:
+def _validate_json_body(body: bytes, admission: NativeAdmission) -> bytes | None:
     try:
         envelope = strict_json_loads(body)
     except ValueError:
         raise NativeRequestError() from None
-    sources = envelope.get("sources") if isinstance(envelope, dict) else None
+    if not isinstance(envelope, dict):
+        raise NativeRequestError()
+    match admission.operation_id:
+        case "audio-speech":
+            return _rewrite_speech_model(body, envelope, admission)
+        case "ner-predict":
+            instances = envelope.get("instances")
+            if set(envelope) != {"instances"} or not isinstance(instances, list) or not instances:
+                raise NativeRequestError()
+            if any(not isinstance(item, str) for item in instances):
+                raise NativeRequestError()
+        case "ner-extract":
+            if set(envelope) != {"text"} or not isinstance(envelope.get("text"), str):
+                raise NativeRequestError()
+        case "document-source" | "document-source-async":
+            _validate_sources(envelope.get("sources"), admission)
+        case _:
+            raise NativeRequestError(403)
+    return None
+
+
+_JSON_WHITESPACE = re.compile(r"[ \t\r\n]*")
+
+
+def _json_token_start(text: str, offset: int) -> int:
+    # The zero-or-more whitespace pattern also matches an empty span.
+    return cast(re.Match[str], _JSON_WHITESPACE.match(text, offset)).end()
+
+
+def _rewrite_speech_model(
+    body: bytes, envelope: dict[str, object], admission: NativeAdmission
+) -> bytes:
+    model = admission.upstream_model
+    if (
+        envelope.get("model") != admission.destination_id
+        or not isinstance(envelope.get("input"), str)
+        or not model
+    ):
+        raise NativeRequestError()
+    # The complete JSON was validated, including unique keys. Use the decoder's
+    # offsets to preserve whitespace, escaping and all other fields exactly.
+    text = body.decode("utf-8")
+    decoder = json.JSONDecoder()
+    offset = _json_token_start(text, 0) + 1
+    while True:
+        key, end = decoder.raw_decode(text, _json_token_start(text, offset))
+        colon = _json_token_start(text, end)
+        start = _json_token_start(text, colon + 1)
+        _, end = decoder.raw_decode(text, start)
+        if key == "model":
+            return (text[:start] + json.dumps(model) + text[end:]).encode("utf-8")
+        offset = _json_token_start(text, end) + 1
+
+
+def _validate_sources(sources: object, admission: NativeAdmission) -> None:
     if not isinstance(sources, list) or not sources:
         raise NativeRequestError()
     total = 0
@@ -281,6 +428,7 @@ class _MultipartUpload:
     def __init__(self, admission: NativeAdmission) -> None:
         self.admission = admission
         self.whisper = admission.destination_id == WHISPER_DESTINATION
+        self.vad = admission.operation_id == "audio-speech-timestamps"
         self.complete = False
         self.files = 0
         self.total_bytes = 0
@@ -353,6 +501,8 @@ class _MultipartUpload:
         self.is_model = self.whisper and name == b"model"
         if self.is_file:
             self.files += 1
+        if self.vad and (name == b"model" or (name == b"file") != self.is_file or self.files > 1):
+            raise NativeRequestError()
         if self.is_model:
             content_type, _ = _options(
                 self.part_headers.get(b"content-type", b"").decode("latin-1"), "content-type"
