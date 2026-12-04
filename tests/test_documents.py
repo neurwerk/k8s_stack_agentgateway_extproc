@@ -27,7 +27,13 @@ from agentgateway_extproc.lib.engine.client import EngineClient
 from agentgateway_extproc.lib.json_limits import MAX_JSON_DEPTH, MAX_JSON_TOKENS
 from agentgateway_extproc.models.engine import EngineAttachmentPart
 
-from .conftest import MODEL_POLICY, REVERSIBLE_TOKEN, body_request, header_request
+from .conftest import (
+    MODEL_POLICY,
+    REVERSIBLE_TOKEN,
+    body_request,
+    header_request,
+    mock_http_session,
+)
 
 
 def _document():
@@ -445,8 +451,8 @@ async def test_document_dispatch(engine_reply, api, pii, extension, case, status
         return httpx.Response(200, json=engine_reply)
 
     async with (
-        httpx.AsyncClient(transport=httpx.MockTransport(native)) as native_http,
-        httpx.AsyncClient(transport=httpx.MockTransport(engine)) as engine_http,
+        mock_http_session(transport=httpx.MockTransport(native)) as native_http,
+        mock_http_session(transport=httpx.MockTransport(engine)) as engine_http,
     ):
         docling = DoclingClient(settings.docling, native_http)
         client = EngineClient(EngineSettings(base_url="https://pii.test"), engine_http)
@@ -582,15 +588,40 @@ async def test_document_dispatch(engine_reply, api, pii, extension, case, status
         "bad-status",
         "native-failure",
         "pdf-timeout",
+        "gateway-busy",
+        "gateway-unmarked",
+        "gateway-transport",
     ],
 )
 async def test_document_admission_retains_native_jobs(case):  # noqa: C901
     entered, release = asyncio.Event(), asyncio.Event()
     thread_entered, thread_release = threading.Event(), threading.Event()
     calls = []
+    gateway = case.startswith("gateway-")
 
     async def native(request):
         calls.append(request.url.path)
+        if gateway:
+            if request.method == "POST":
+                assert request.headers["expect"] == "100-continue"
+                if len(calls) == 1:
+                    if case == "gateway-transport":
+                        raise httpx.ReadError("synthetic disconnect")
+                    headers = (
+                        {"x-neurwerk-native-admission": "not-forwarded"}
+                        if case == "gateway-busy"
+                        else {}
+                    )
+                    return httpx.Response(503, headers=headers)
+                return httpx.Response(
+                    200,
+                    json={"task_id": "safe-job", "task_type": "convert", "task_status": "success"},
+                )
+            assert "expect" not in request.headers
+            return httpx.Response(
+                200,
+                json={"status": "success", "errors": [], "document": {"json_content": _document()}},
+            )
         if request.method == "POST" and case == "post-lost":
             raise httpx.ReadError("private upstream content")
         if request.method == "GET":
@@ -621,17 +652,40 @@ async def test_document_admission_retains_native_jobs(case):  # noqa: C901
     settings = DoclingSettings(
         enabled=True,
         base_url="https://docling.test",
-        api_key="test-only",
+        mode="gateway" if gateway else "direct",
+        api_key=None if gateway else "test-only",
+        gateway_base_url="https://gateway.test" if gateway else None,
+        gateway_api_key="platform-test-only" if gateway else None,
         timeout=0.2 if case == "deadline" else 5,
     )
     parts = [EngineAttachmentPart(type="file", file=_upload()) for _ in range(2)]
+    if gateway:
+        async with mock_http_session(transport=httpx.MockTransport(native)) as http:
+            client = DoclingClient(settings, http)
+            submit = "/self-hosted/api/v1/document/file/async"
+            try:
+                with pytest.raises(DocumentError) as rejected:
+                    await client.convert(parts)
+                assert rejected.value.status == 503
+                assert calls == [submit]
+                if case == "gateway-busy":
+                    assert rejected.value.diagnostic == "gateway_submission_not_forwarded"
+                    assert await client.convert(parts[:1])
+                    assert calls == [submit, submit, "/self-hosted/api/v1/document/result/safe-job"]
+                else:
+                    with pytest.raises(DocumentError):
+                        await client.convert(parts[:1])
+                    assert calls == [submit]
+            finally:
+                await client.close()
+        return
     if case == "pdf-timeout":
         parts = [EngineAttachmentPart(type="file", file=_upload("pdf"))]
         with patch(
             "agentgateway_extproc.lib.documents.subprocess.run",
             side_effect=subprocess.TimeoutExpired("fixed-command", 10),
         ) as run:
-            async with httpx.AsyncClient(transport=httpx.MockTransport(native)) as http:
+            async with mock_http_session(transport=httpx.MockTransport(native)) as http:
                 client = DoclingClient(settings, http)
                 with pytest.raises(DocumentError) as error:
                     await client.convert(parts)
@@ -643,7 +697,7 @@ async def test_document_admission_retains_native_jobs(case):  # noqa: C901
                 assert not calls and client._task is None
                 await client.close()
         return
-    async with httpx.AsyncClient(transport=httpx.MockTransport(native)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(native)) as http:
         client = DoclingClient(settings, http)
         preflight_patch = patch(
             "agentgateway_extproc.lib.docling.preflight", side_effect=blocked_preflight
@@ -699,4 +753,4 @@ async def test_document_admission_retains_native_jobs(case):  # noqa: C901
     owned = DoclingClient(settings)
     assert owned._client is not None
     await owned.close()
-    assert owned._client.is_closed
+    assert owned._client.closed

@@ -9,6 +9,8 @@ from pydantic import SecretStr
 from agentgateway_extproc.config.settings import ImageInspectionSettings
 from agentgateway_extproc.lib.image_inspection import ImageInspectionClient, ImageInspectionResult
 
+from .conftest import mock_http_session
+
 
 async def test_client_uses_fixed_request_and_accepts_only_bounded_result():
     seen: dict[str, object] = {}
@@ -35,12 +37,12 @@ async def test_client_uses_fixed_request_and_accepts_only_bounded_result():
         api_key=SecretStr("test-only"),
         model="private-reader",
     )
-    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    http = mock_http_session(transport=httpx.MockTransport(handler))
     client = ImageInspectionClient(settings, http)
     try:
         result = await client.inspect(b"\x89PNG\r\n\x1a\ncanonical")
     finally:
-        await http.aclose()
+        await http.close()
 
     assert result.outcome == "text_extracted" and result.transcription == "Jane Doe"
     assert seen["model"] == "private-reader"
@@ -91,7 +93,7 @@ async def test_client_maps_native_ocr_outcomes(finish_reason, content, expected)
         api_key=SecretStr("test-only"),
         model="private-reader",
     )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(handler)) as http:
         result = await ImageInspectionClient(settings, http).inspect(b"canonical-png")
 
     assert result == expected

@@ -8,10 +8,11 @@ import re
 import ssl
 from typing import Literal
 
-import httpx
+import aiohttp
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agentgateway_extproc.config.settings import ImageInspectionSettings
+from agentgateway_extproc.lib.http import create_session
 from agentgateway_extproc.lib.json_limits import strict_json_loads
 
 _MAX_RESPONSE_BYTES = 262_144
@@ -37,19 +38,18 @@ class ImageInspectionClient:
     def __init__(
         self,
         settings: ImageInspectionSettings,
-        client: httpx.AsyncClient | None = None,
+        client: aiohttp.ClientSession | None = None,
     ) -> None:
         """Own a verified HTTP client unless a test transport is supplied."""
         self.settings = settings
         self._client = client
         self._owns_client = client is None
         if client is None and settings.enabled:
-            self._client = httpx.AsyncClient(
-                verify=ssl.create_default_context(cafile=settings.ca_cert),
-                trust_env=False,
-                follow_redirects=False,
-                timeout=httpx.Timeout(settings.timeout),
-                limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
+            self._client = create_session(
+                settings.timeout,
+                tls=ssl.create_default_context(cafile=settings.ca_cert),
+                limit=1,
+                auto_decompress=False,
             )
 
     async def inspect(self, png: bytes) -> ImageInspectionResult:
@@ -77,7 +77,7 @@ class ImageInspectionClient:
         try:
             async with (
                 asyncio.timeout(self.settings.timeout),
-                client.stream(
+                client.request(
                     "POST",
                     self.settings.base_url.rstrip("/") + "/v1/chat/completions",
                     headers={
@@ -85,29 +85,28 @@ class ImageInspectionClient:
                         "Accept-Encoding": "identity",
                     },
                     json=payload,
-                    follow_redirects=False,
+                    allow_redirects=False,
                 ) as response,
             ):
-                if (
-                    not response.is_success
-                    or response.headers.get("content-encoding", "identity") != "identity"
-                ):
+                if not 200 <= response.status < 300 or response.headers.getall(
+                    "content-encoding", ["identity"]
+                ) != ["identity"]:
                     return ImageInspectionResult(outcome="failed")
                 content = bytearray()
-                async for chunk in response.aiter_bytes():
+                async for chunk in response.content.iter_chunked(65_536):
                     if len(content) + len(chunk) > _MAX_RESPONSE_BYTES:
                         return ImageInspectionResult(outcome="failed")
                     content.extend(chunk)
             return _parse_result(content)
-        except (TimeoutError, httpx.TimeoutException):
+        except TimeoutError:
             raise ImageInspectionTimeoutError from None
-        except (httpx.HTTPError, UnicodeDecodeError, ValueError, ValidationError):
+        except (aiohttp.ClientError, UnicodeDecodeError, ValueError, ValidationError):
             return ImageInspectionResult(outcome="failed")
 
     async def close(self) -> None:
         """Close the owned HTTP transport."""
         if self._owns_client and self._client is not None:
-            await self._client.aclose()
+            await self._client.close()
 
 
 def _parse_result(content: bytearray) -> ImageInspectionResult:

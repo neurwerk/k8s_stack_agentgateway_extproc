@@ -18,6 +18,7 @@ from .conftest import (
     REVERSIBLE_TOKEN,
     body_request,
     header_request,
+    mock_http_session,
     response_body,
     response_headers,
 )
@@ -113,7 +114,7 @@ async def reflection_engine(engine_reply):
             )
         return httpx.Response(200, json=reply)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(analyze)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(analyze)) as http:
         yield EngineClient(EngineSettings(base_url="https://engine.example.test"), http), calls
 
 

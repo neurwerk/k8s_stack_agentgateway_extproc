@@ -20,6 +20,9 @@ EXPLANATIONS = {
     "result_rejected": "Conversion result is incomplete, has errors, or lacks a document.",
     "transport_unavailable": "The extraction HTTP client is unavailable.",
     "http_status_rejected": "The extraction service returned a non-success HTTP status.",
+    "gateway_submission_not_forwarded": (
+        "The gateway refused the submission before forwarding it."
+    ),
     "http_encoding_rejected": "The extraction response uses an unsupported content encoding.",
     "http_response_limit": "The extraction response exceeds the configured byte limit.",
     "http_timeout": "The extraction HTTP request timed out.",

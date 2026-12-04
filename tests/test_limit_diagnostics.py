@@ -18,6 +18,8 @@ from agentgateway_extproc.models.exceptions import (
     InvalidEngineReplyError,
 )
 
+from .conftest import mock_http_session
+
 
 def _error():
     return {
@@ -55,7 +57,7 @@ def test_v2_limit_is_preserved_and_v1_still_accepted():
 async def test_receipt_limit_from_engine_preserves_configured_maximum():
     payload = _error()
     payload["error"]["limit"].update(reason="reasoning_fingerprints", unit="items", exact=True)
-    async with httpx.AsyncClient(
+    async with mock_http_session(
         transport=httpx.MockTransport(lambda request: httpx.Response(413, json=payload))
     ) as transport:
         client = EngineClient(EngineSettings(base_url="https://engine.test"), transport)
@@ -74,7 +76,7 @@ async def test_engine_call_threads_correlation_header_and_rejection():
         assert request.headers["x-correlation-id"] == "test-correlation"
         return httpx.Response(413, json=_error())
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+    async with mock_http_session(transport=httpx.MockTransport(handler)) as transport:
         client = EngineClient(EngineSettings(base_url="https://engine.test"), transport)
         with pytest.raises(EnginePolicyError) as caught:
             await client.analyze_request(
@@ -148,8 +150,13 @@ async def test_engine_reply_byte_limit_stops_reading():
                 consumed += 1
                 yield chunk
 
-    with pytest.raises(InvalidEngineReplyError) as caught:
-        await _read_bounded(httpx.Response(200, stream=Stream()), 5)
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=Stream()))
+    async with (
+        mock_http_session(transport=transport) as client,
+        client.get("https://engine.test") as response,
+    ):
+        with pytest.raises(InvalidEngineReplyError) as caught:
+            await _read_bounded(response, 5)
     assert consumed == 2
     assert caught.value.limit is not None
     assert caught.value.limit.model_dump() == {

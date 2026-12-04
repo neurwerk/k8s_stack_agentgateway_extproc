@@ -25,6 +25,8 @@ from agentgateway_extproc.models.exceptions import (
 )
 from tests.conftest import segment_reply
 
+from .conftest import mock_http_session
+
 ERROR_CASES = tuple((code, *contract) for code, contract in ENGINE_ERROR_CONTRACT.items())
 MAX_ENGINE_RESPONSE_BYTES = 10_485_760
 
@@ -107,7 +109,7 @@ async def test_source_only_reply_keeps_policy_separate_from_text_scans(engine_re
         assert wire["text_pii_enabled"] is False and wire["mcp_sources"] == [source]
         return httpx.Response(200, json=segment_reply(engine_reply))
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(analyze)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(analyze)) as http:
         client = EngineClient(EngineSettings(base_url="https://engine.example.test"), http)
         if case in {"pass", "block", "reroute", "face"}:
             reply = await client.analyze_request(
@@ -196,7 +198,7 @@ async def test_source_only_cached_reroute_preserves_historical_text_evidence(eng
                     original, "a" * 64, text_pii_enabled=False, mcp_sources=[source]
                 )
     finally:
-        await client._client.aclose()
+        await client._client.close()
 
 
 class ChunkedResponseStream(httpx.AsyncByteStream):
@@ -225,7 +227,7 @@ def _client_returning(status: int, content: bytes) -> EngineClient:
 
     return EngineClient(
         EngineSettings(base_url="https://pii-engine.test"),
-        httpx.AsyncClient(
+        mock_http_session(
             transport=httpx.MockTransport(handler), base_url="https://pii-engine.test"
         ),
     )
@@ -241,7 +243,7 @@ def _client_streaming(status: int, content: bytes) -> EngineClient:
 
     return EngineClient(
         EngineSettings(base_url="https://pii-engine.test"),
-        httpx.AsyncClient(
+        mock_http_session(
             transport=httpx.MockTransport(handler), base_url="https://pii-engine.test"
         ),
     )
@@ -273,14 +275,14 @@ def test_engine_client_loads_mtls_identity_into_verification_context() -> None:
 
     with (
         patch("agentgateway_extproc.lib.engine.client.ssl.create_default_context") as create,
-        patch("agentgateway_extproc.lib.engine.client.httpx.AsyncClient") as async_client,
+        patch("agentgateway_extproc.lib.engine.client.create_session") as async_client,
     ):
         create.return_value = context
         EngineClient(settings)
 
     create.assert_called_once_with(cafile="ca.crt")
     context.load_cert_chain.assert_called_once_with(certfile="tls.crt", keyfile="tls.key")
-    assert async_client.call_args.kwargs["verify"] is context
+    assert async_client.call_args.kwargs["tls"] is context
     assert "cert" not in async_client.call_args.kwargs
 
 
@@ -317,7 +319,7 @@ async def test_segment_wire_excludes_provider_controls_and_preserves_them_locall
         }
         return httpx.Response(200, json=segment_reply(engine_reply))
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(handler)) as http:
         client = EngineClient(EngineSettings(base_url="https://pii-engine.test"), http)
         reply = await client.analyze_request(parse_request(payload), "a" * 64, document=document)
     assert reply.request is not None
@@ -641,7 +643,7 @@ async def test_engine_readiness_has_a_separate_overall_deadline(engine_reply, op
             await asyncio.sleep(1)
         return response
 
-    async with httpx.AsyncClient(
+    async with mock_http_session(
         transport=httpx.MockTransport(handler), base_url="https://pii-engine.test", timeout=0.04
     ) as http:
         client = EngineClient(
@@ -678,7 +680,7 @@ async def test_engine_client_sends_only_opaque_session_key(engine_reply: dict[st
 
     client = EngineClient(
         EngineSettings(base_url="https://pii-engine.test"),
-        httpx.AsyncClient(
+        mock_http_session(
             transport=httpx.MockTransport(handler), base_url="https://pii-engine.test"
         ),
     )
@@ -698,7 +700,7 @@ async def test_engine_client_rejects_unknown_reply_fields(engine_reply: dict[str
 
     client = EngineClient(
         EngineSettings(base_url="https://pii-engine.test"),
-        httpx.AsyncClient(
+        mock_http_session(
             transport=httpx.MockTransport(handler), base_url="https://pii-engine.test"
         ),
     )
@@ -723,7 +725,7 @@ async def test_engine_client_rejects_duplicate_reversal_keys(
 
     client = EngineClient(
         EngineSettings(base_url="https://pii-engine.test"),
-        httpx.AsyncClient(
+        mock_http_session(
             transport=httpx.MockTransport(handler), base_url="https://pii-engine.test"
         ),
     )

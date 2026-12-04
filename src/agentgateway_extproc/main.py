@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+from contextlib import AsyncExitStack
 from typing import cast
 
 import grpc
@@ -44,11 +45,20 @@ def main() -> None:
 
 async def _run(settings: Settings) -> None:
     """Create clients and serve gRPC plus HTTP endpoints."""
-    client = EngineClient(settings.engine)
-    image_inspection = ImageInspectionClient(settings.image_inspection)
-    docling = DoclingClient(settings.docling, image_inspection=image_inspection)
-    preferences = NoticePreferencesClient(settings.notice_preferences)
-    server = create_grpc_server(settings, client, docling, preferences)
+    async with AsyncExitStack() as clients:
+        client = EngineClient(settings.engine)
+        clients.push_async_callback(client.close)
+        image_inspection = ImageInspectionClient(settings.image_inspection)
+        clients.push_async_callback(image_inspection.close)
+        docling = DoclingClient(settings.docling, image_inspection=image_inspection)
+        clients.push_async_callback(docling.close)
+        preferences = NoticePreferencesClient(settings.notice_preferences)
+        clients.push_async_callback(preferences.close)
+        server = create_grpc_server(settings, client, docling, preferences)
+        await _serve(settings, server, client)
+
+
+async def _serve(settings: Settings, server: grpc.aio.Server, client: EngineClient) -> None:
     server.add_insecure_port("[::]:9000")
     await server.start()
     http_server = uvicorn.Server(
@@ -72,10 +82,6 @@ async def _run(settings: Settings) -> None:
     finally:
         try:
             await server.stop(grace=settings.shutdown_grace_seconds)
-            await docling.close()
-            await image_inspection.close()
-            await client.close()
-            await preferences.close()
         finally:
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)

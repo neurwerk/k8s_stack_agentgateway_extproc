@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
+from typing import cast
+from unittest.mock import MagicMock, Mock
 
+import aiohttp
 import httpx
 import pytest
+from multidict import CIMultiDict
 from neurwerk_request_segments import extract_request, parse_request
 
 from agentgateway_extproc.config.settings import EngineSettings
@@ -20,6 +25,70 @@ MODEL_POLICY: dict[str, object] = {
     "principal_id": "principal-1",
     "models": {"test": True},
 }
+
+
+def mock_http_session(**kwargs) -> aiohttp.ClientSession:
+    """Keep existing HTTPX test handlers behind an injected aiohttp session double."""
+    transport = httpx.AsyncClient(**kwargs)
+
+    @asynccontextmanager
+    async def request(
+        method,
+        url,
+        *,
+        data=None,
+        json=None,
+        headers=None,
+        expect100=False,
+        allow_redirects=False,
+        params=None,
+    ):
+        headers = dict(headers or {})
+        content = None
+        if data is not None:
+            payload = data()
+            content = await payload.as_bytes()
+            headers.update(payload.headers)
+        if expect100:
+            headers["Expect"] = "100-continue"
+        try:
+            async with transport.stream(
+                method,
+                url,
+                params=params,
+                headers=headers,
+                content=content,
+                json=json,
+                follow_redirects=allow_redirects,
+            ) as response:
+                wrapped = Mock(spec=aiohttp.ClientResponse)
+                wrapped.status = response.status_code
+                wrapped.headers = CIMultiDict(response.headers.multi_items())
+                wrapped.content = Mock()
+                wrapped.content.iter_chunked.side_effect = lambda _: response.aiter_bytes()
+
+                async def response_json(**_kwargs):
+                    await response.aread()
+                    return response.json()
+
+                wrapped.json = response_json
+                yield wrapped
+        except httpx.TimeoutException as exc:
+            raise TimeoutError from exc
+        except httpx.HTTPError as exc:
+            raise aiohttp.ClientConnectionError from exc
+
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.request = request
+    session.get = lambda url, **kwargs: request("GET", url, **kwargs)
+    session.close = transport.aclose
+
+    async def close(*_args):
+        await session.close()
+
+    session.__aenter__.return_value = session
+    session.__aexit__.side_effect = close
+    return cast(aiohttp.ClientSession, session)
 
 
 def segment_reply(reply: dict[str, object]) -> dict[str, object]:
@@ -95,7 +164,7 @@ def engine_client(engine_reply: dict[str, object]) -> EngineClient:
 
     return EngineClient(
         EngineSettings(base_url="https://pii-engine.test"),
-        httpx.AsyncClient(
+        mock_http_session(
             transport=httpx.MockTransport(handler), base_url="https://pii-engine.test"
         ),
     )
@@ -143,7 +212,7 @@ async def source_engine(engine_reply):
             reply["visual_findings"] = wire["visual_findings"]
         return httpx.Response(200, json=reply)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(analyze)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(analyze)) as http:
         yield EngineClient(EngineSettings(base_url="https://engine.example.test"), http), calls
 
 

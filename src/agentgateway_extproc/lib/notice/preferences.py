@@ -8,10 +8,11 @@ import ssl
 import time
 from collections import OrderedDict
 
-import httpx
+import aiohttp
 from pydantic import BaseModel, ConfigDict
 
 from agentgateway_extproc.config.settings import NoticePreferencesSettings
+from agentgateway_extproc.lib.http import create_session
 from agentgateway_extproc.models.admission import AdmissionContext
 from agentgateway_extproc.models.destination import ModelDestinationPolicy
 
@@ -44,7 +45,7 @@ class NoticePreferencesClient:
     """Share a short-lived, principal-scoped cache across request streams."""
 
     def __init__(
-        self, settings: NoticePreferencesSettings, client: httpx.AsyncClient | None = None
+        self, settings: NoticePreferencesSettings, client: aiohttp.ClientSession | None = None
     ) -> None:
         """Create the private mTLS client only when lookup is enabled."""
         self._settings = settings
@@ -58,16 +59,12 @@ class NoticePreferencesClient:
                 raise ValueError("notice preferences require mTLS files")  # noqa: TRY003
             context = ssl.create_default_context(cafile=settings.ca_cert)
             context.load_cert_chain(certfile=settings.client_cert, keyfile=settings.client_key)
-            self._client = httpx.AsyncClient(
-                base_url=settings.base_url.rstrip("/"),
-                verify=context,
-                timeout=httpx.Timeout(settings.timeout),
-            )
+            self._client = create_session(settings.timeout, tls=context)
 
     async def close(self) -> None:
         """Release the owned connection pool."""
         if self._owns_client and self._client is not None:
-            await self._client.aclose()
+            await self._client.close()
 
     async def get(self, policy: ModelDestinationPolicy | AdmissionContext) -> NoticePreferences:
         """Fetch at most once per stream; errors never delay model traffic beyond the timeout."""
@@ -86,10 +83,15 @@ class NoticePreferencesClient:
             params["credential_id"] = personal_id
         try:
             async with asyncio.timeout(self._settings.timeout):
-                async with self._client.stream("GET", _PATH, params=params) as response:
-                    response.raise_for_status()
+                async with self._client.get(
+                    self._settings.base_url.rstrip("/") + _PATH,
+                    params=params,
+                    allow_redirects=False,
+                ) as response:
+                    if not 200 <= response.status < 300:
+                        return DEFAULT_PREFERENCES
                     content = bytearray()
-                    async for chunk in response.aiter_bytes():
+                    async for chunk in response.content.iter_chunked(65_536):
                         if len(content) + len(chunk) > _MAX_BYTES:
                             return DEFAULT_PREFERENCES
                         content.extend(chunk)
@@ -109,7 +111,7 @@ class NoticePreferencesClient:
                 }:
                     return DEFAULT_PREFERENCES
                 preferences = NoticePreferences.model_validate(payload, strict=True)
-        except (TimeoutError, httpx.HTTPError, ValueError):
+        except (TimeoutError, aiohttp.ClientError, ValueError):
             return DEFAULT_PREFERENCES
         self._cache[key] = (time.monotonic() + _TTL, preferences)
         self._cache.move_to_end(key)

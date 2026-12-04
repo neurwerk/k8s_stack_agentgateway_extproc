@@ -15,7 +15,7 @@ from agentgateway_extproc.lib.engine.client import EngineClient
 from agentgateway_extproc.lib.native_admission import NATIVE_ADMISSION, NATIVE_PROOF
 from agentgateway_extproc.models.exceptions import ENGINE_ERROR_CONTRACT
 
-from .conftest import body_request, header_request, request_json, segment_reply
+from .conftest import body_request, header_request, mock_http_session, request_json, segment_reply
 
 ERROR_CASES = tuple((code, *contract) for code, contract in ENGINE_ERROR_CONTRACT.items())
 
@@ -48,7 +48,7 @@ async def test_grpc_servicer_returns_503_on_engine_failure(engine_reply, failure
 
     client = EngineClient(
         EngineSettings(base_url="https://pii-engine.test"),
-        httpx.AsyncClient(
+        mock_http_session(
             transport=httpx.MockTransport(handler), base_url="https://pii-engine.test"
         ),
     )
@@ -81,7 +81,7 @@ async def test_grpc_servicer_propagates_valid_typed_engine_errors(
 
     client = EngineClient(
         EngineSettings(base_url="https://pii-engine.test"),
-        httpx.AsyncClient(
+        mock_http_session(
             transport=httpx.MockTransport(handler), base_url="https://pii-engine.test"
         ),
     )
@@ -123,7 +123,7 @@ async def test_grpc_servicer_does_not_forward_invalid_engine_error_body(caplog) 
 
     client = EngineClient(
         EngineSettings(base_url="https://pii-engine.test"),
-        httpx.AsyncClient(
+        mock_http_session(
             transport=httpx.MockTransport(handler), base_url="https://pii-engine.test"
         ),
     )

@@ -10,10 +10,13 @@ import re
 import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urlsplit
 
-import httpx
+import aiohttp
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from agentgateway_extproc.lib.http import create_session
 
 EXPECTED_NAME = "rejected-request-debug"
 RETENTION = timedelta(hours=72)
@@ -45,17 +48,20 @@ class RetentionSettings(BaseSettings):
     @classmethod
     def validate_origin(cls, value: str) -> str:
         """Require an explicit HTTP origin without embedded credentials."""
-        url = httpx.URL(value)
+        url = urlsplit(value)
         if (
             url.scheme not in {"http", "https"}
-            or not url.host
-            or url.userinfo
+            or re.search(r"[\x00-\x20\x7f\\]", value)
+            or not url.hostname
+            or url.username is not None
+            or url.password is not None
+            or url.port == 0
             or url.query
             or url.fragment
             or url.path not in {"", "/"}
         ):
             raise RetentionError
-        return str(url).rstrip("/")
+        return url.geturl().rstrip("/")
 
     @field_validator("public_key", "secret_key")
     @classmethod
@@ -145,11 +151,26 @@ class Counts:
     backlog: bool = False
 
 
-async def verify_project(client: httpx.AsyncClient, settings: RetentionSettings) -> str:
+async def _public_json(
+    client: aiohttp.ClientSession,
+    method: str,
+    path: str,
+    *,
+    params: dict[str, str] | None = None,
+    payload: dict[str, list[str]] | None = None,
+) -> object:
+    async with client.request(
+        method, path, params=params, json=payload, allow_redirects=False
+    ) as response:
+        if not 200 <= response.status < 300:
+            raise RetentionError
+        return await response.json(content_type=None)
+
+
+async def verify_project(client: aiohttp.ClientSession, settings: RetentionSettings) -> str:
     """Authorize deletion only in the exact dedicated project and organization."""
-    response = await client.get("/api/public/projects")
-    response.raise_for_status()
-    project = Projects.model_validate(response.json()).data[0]
+    reply = await _public_json(client, "GET", "/api/public/projects")
+    project = Projects.model_validate(reply).data[0]
     if (
         project.name != EXPECTED_NAME
         or project.organization.name != EXPECTED_NAME
@@ -171,7 +192,7 @@ def validate_observation(observation: Observation, project_id: str, cutoff: date
 
 
 async def has_expired(
-    client: httpx.AsyncClient,
+    client: aiohttp.ClientSession,
     project_id: str,
     cutoff: datetime,
     counts: Counts,
@@ -184,10 +205,9 @@ async def has_expired(
     params = {"toStartTime": cutoff.isoformat(), "fields": "time", "limit": "1"}
     if starts_at is not None:
         params["fromStartTime"] = starts_at.isoformat()
-    response = await client.get("/api/public/v2/observations", params=params)
-    response.raise_for_status()
+    value = await _public_json(client, "GET", "/api/public/v2/observations", params=params)
     counts.probes += 1
-    page = ObservationPage.model_validate(response.json())
+    page = ObservationPage.model_validate(value)
     if len(page.data) > 1 or (not page.data and page.meta.cursor is not None):
         raise RetentionError
     for observation in page.data:
@@ -198,7 +218,7 @@ async def has_expired(
 
 
 async def oldest_window(
-    client: httpx.AsyncClient, project_id: str, cutoff: datetime, counts: Counts
+    client: aiohttp.ClientSession, project_id: str, cutoff: datetime, counts: Counts
 ) -> datetime | None:
     """Bisect time to an oldest occupied window, since v4.28.1 has no sort option.
 
@@ -223,7 +243,7 @@ async def oldest_window(
 
 
 async def collect_expired(
-    client: httpx.AsyncClient,
+    client: aiohttp.ClientSession,
     project_id: str,
     cutoff: datetime,
     counts: Counts,
@@ -235,9 +255,8 @@ async def collect_expired(
     cursors: set[str] = set()
     traces: dict[str, None] = {}
     for _ in range(MAX_PAGES):
-        response = await client.get("/api/public/v2/observations", params=params)
-        response.raise_for_status()
-        page = ObservationPage.model_validate(response.json())
+        value = await _public_json(client, "GET", "/api/public/v2/observations", params=params)
+        page = ObservationPage.model_validate(value)
         counts.pages += 1
         for observation in page.data:
             validate_observation(observation, project_id, cutoff)
@@ -257,7 +276,7 @@ async def collect_expired(
 
 
 async def expire(
-    client: httpx.AsyncClient,
+    client: aiohttp.ClientSession,
     settings: RetentionSettings,
     counts: Counts,
     *,
@@ -280,23 +299,24 @@ async def expire(
         )
         for offset in range(0, len(traces), DELETE_BATCH_SIZE):
             batch = traces[offset : offset + DELETE_BATCH_SIZE]
-            response = await client.request(
-                "DELETE", "/api/public/traces", json={"traceIds": batch}
+            result = await _public_json(
+                client, "DELETE", "/api/public/traces", payload={"traceIds": batch}
             )
-            response.raise_for_status()
-            DeletionAcknowledgement.model_validate(response.json())
+            DeletionAcknowledgement.model_validate(result)
             counts.queued += len(batch)
 
 
 async def run(counts: Counts) -> None:
     """Construct a bounded client without proxy inheritance or redirects."""
     settings = RetentionSettings()
-    async with httpx.AsyncClient(
+    async with create_session(
+        REQUEST_TIMEOUT_SECONDS,
         base_url=settings.base_url,
-        auth=(settings.public_key.get_secret_value(), settings.secret_key.get_secret_value()),
-        timeout=REQUEST_TIMEOUT_SECONDS,
-        follow_redirects=False,
-        trust_env=False,
+        headers={
+            "Authorization": aiohttp.encode_basic_auth(
+                settings.public_key.get_secret_value(), settings.secret_key.get_secret_value()
+            ),
+        },
     ) as client:
         await expire(client, settings, counts)
 

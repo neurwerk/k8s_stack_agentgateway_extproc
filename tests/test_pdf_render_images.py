@@ -35,7 +35,7 @@ from agentgateway_extproc.models.destination import (
 from agentgateway_extproc.models.engine import EngineAttachmentPart, VisualFindings
 from agentgateway_extproc.models.exceptions import EnginePolicyError
 
-from .conftest import body_request, header_request
+from .conftest import body_request, header_request, mock_http_session
 from .test_documents import _document, _upload
 from .test_images import image_part
 from .test_typed_attachments_v4 import _pass_reply, _v4_policy
@@ -531,7 +531,7 @@ async def test_extraction_http_options_and_original_bytes(real_children):
             200, json={"status": "success", "errors": [], "document": {"json_content": doc}}
         )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+    async with mock_http_session(transport=httpx.MockTransport(transport)) as client:
         docling = DoclingClient(
             DoclingSettings(
                 enabled=True,
@@ -586,7 +586,7 @@ async def test_pdf_page_boundary_rejects_complete_batch_before_http(real_childre
             },
         )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(transport)) as http:
         docling = DoclingClient(settings, http)
         try:
             result = await docling.convert(
@@ -611,7 +611,7 @@ async def test_legacy_images_are_rejected_before_normalization_or_http():
     def unexpected(request):
         pytest.fail("legacy image policy must not submit a conversion")
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(unexpected)) as http:
         docling = DoclingClient(DoclingSettings(enabled=True, api_key=SecretStr("test-only")), http)
         try:
             with patch("agentgateway_extproc.lib.documents._normalize_image") as normalize:
@@ -758,7 +758,7 @@ async def test_unknown_jobs_and_bad_envelopes_do_not_retry(real_children, failur
             },
         )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+    async with mock_http_session(transport=httpx.MockTransport(transport)) as client:
         docling = DoclingClient(
             DoclingSettings(enabled=True, api_key=SecretStr("test-only")),
             client,

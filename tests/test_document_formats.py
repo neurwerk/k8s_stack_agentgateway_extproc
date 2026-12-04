@@ -15,6 +15,7 @@ from agentgateway_extproc.lib.docling import DoclingClient
 from agentgateway_extproc.lib.documents import _MIMES, DocumentError, preflight
 from agentgateway_extproc.models.engine import EngineAttachmentPart
 
+from .conftest import mock_http_session
 from .test_documents import _upload
 
 
@@ -80,7 +81,7 @@ async def test_native_extension_mime_and_backend_are_preserved(extension, data, 
         requests.append(request)
         return httpx.Response(200, json={})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+    async with mock_http_session(transport=httpx.MockTransport(respond)) as client:
         docling = DoclingClient(
             DoclingSettings(base_url="https://docling.test", api_key=SecretStr("test")), client
         )

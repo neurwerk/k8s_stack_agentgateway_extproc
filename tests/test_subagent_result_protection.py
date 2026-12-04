@@ -8,7 +8,7 @@ from agentgateway_extproc.config.settings import EngineSettings
 from agentgateway_extproc.lib.engine.client import EngineClient
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
 
-from .conftest import REVERSIBLE_TOKEN, body_request, header_request
+from .conftest import REVERSIBLE_TOKEN, body_request, header_request, mock_http_session
 
 
 async def test_next_pii_enabled_parent_request_masks_subagent_tool_result(engine_reply):
@@ -57,7 +57,7 @@ async def test_next_pii_enabled_parent_request_masks_subagent_tool_result(engine
         ]
         return httpx.Response(200, json=engine_reply)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(analyze)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(analyze)) as http:
         client = EngineClient(EngineSettings(base_url="https://engine.example.test"), http)
         handler = StreamHandler(client)
         await handler.handle(header_request())

@@ -22,6 +22,7 @@ from .conftest import (
     REVERSIBLE_TOKEN,
     body_request,
     header_request,
+    mock_http_session,
     response_body,
     response_headers,
 )
@@ -97,8 +98,8 @@ async def test_partial_warning_reaches_model_and_policy(api, pii, streaming, mod
     request.update(_response_controls(api, mode))
     settings = DoclingSettings(enabled=True, base_url="https://docling.test", api_key="test-only")
     async with (
-        httpx.AsyncClient(transport=_transport(result)) as http,
-        httpx.AsyncClient(transport=httpx.MockTransport(analyze)) as engine_http,
+        mock_http_session(transport=_transport(result)) as http,
+        mock_http_session(transport=httpx.MockTransport(analyze)) as engine_http,
     ):
         engine = EngineClient(EngineSettings(base_url="https://pii.test"), engine_http)
         client = DoclingClient(settings, http)
@@ -252,7 +253,7 @@ async def test_partial_result_still_requires_usable_valid_document(case):
         result["document"] = {}
     settings = DoclingSettings(enabled=True, base_url="https://docling.test", api_key="test-only")
     task_status = "partial_success" if case == "task-partial" else "success"
-    async with httpx.AsyncClient(transport=_transport(result, task_status)) as http:
+    async with mock_http_session(transport=_transport(result, task_status)) as http:
         client = DoclingClient(settings, http)
         try:
             parts = [EngineAttachmentPart(type="file", file=_upload("pdf"))]

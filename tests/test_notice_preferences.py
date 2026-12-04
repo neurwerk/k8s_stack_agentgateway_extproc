@@ -19,7 +19,7 @@ from agentgateway_extproc.models.destination import ModelDestinationPolicy
 from agentgateway_extproc.models.engine import AnalysisMetadata, PIIReport, VisualFindings
 from agentgateway_extproc.models.exceptions import TrustedMetadataError
 
-from .conftest import MODEL_POLICY, body_request, header_request
+from .conftest import MODEL_POLICY, body_request, header_request, mock_http_session
 
 STUDIO_SETTINGS = NoticePreferencesSettings(
     enabled=True, ca_cert="ca", client_cert="cert", client_key="key"
@@ -66,7 +66,7 @@ async def test_lookup_uses_principal_and_only_personal_id_and_caches(engine_clie
 
     client = NoticePreferencesClient(
         STUDIO_SETTINGS,
-        httpx.AsyncClient(transport=httpx.MockTransport(reply), base_url="https://studio.test"),
+        mock_http_session(transport=httpx.MockTransport(reply), base_url="https://studio.test"),
     )
     personal = ModelDestinationPolicy.model_validate(
         {
@@ -114,7 +114,7 @@ async def test_lookup_uses_principal_and_only_personal_id_and_caches(engine_clie
     ],
 )
 async def test_missing_or_invalid_studio_response_defaults_all_on(response) -> None:
-    async with httpx.AsyncClient(
+    async with mock_http_session(
         transport=httpx.MockTransport(lambda _: response), base_url="https://studio.test"
     ) as http:
         client = NoticePreferencesClient(STUDIO_SETTINGS, http)
@@ -129,7 +129,7 @@ async def test_slow_studio_falls_back_within_the_short_deadline() -> None:
         await asyncio.sleep(0.2)
         return httpx.Response(200, json=DEFAULT_PREFERENCES.model_dump())
 
-    async with httpx.AsyncClient(
+    async with mock_http_session(
         transport=httpx.MockTransport(slow), base_url="https://studio.test"
     ) as http:
         client = NoticePreferencesClient(STUDIO_SETTINGS.model_copy(update={"timeout": 0.01}), http)
@@ -151,7 +151,7 @@ async def test_legacy_reply_inherits_new_flags_and_invalid_versions_fall_back() 
         ({**DEFAULT_PREFERENCES.model_dump(), "show_pass": "false"}, DEFAULT_PREFERENCES),
         ({**DEFAULT_PREFERENCES.model_dump(), "unknown": True}, DEFAULT_PREFERENCES),
     ]:
-        async with httpx.AsyncClient(
+        async with mock_http_session(
             transport=httpx.MockTransport(lambda _, value=payload: httpx.Response(200, json=value)),
             base_url="https://studio.test",
         ) as http:

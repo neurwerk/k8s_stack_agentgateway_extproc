@@ -37,6 +37,7 @@ from .conftest import (
     header_request,
     mcp_headers,
     mcp_policy,
+    mock_http_session,
     request_json,
     response_body,
     response_headers,
@@ -107,7 +108,7 @@ async def test_canonical_source_selector_and_session_ignore_spoofed_hints(
         calls.append((json.loads(request.content), request.headers["x-pii-session-key"]))
         return httpx.Response(200, json=segment_reply(engine_reply))
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(analyze)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(analyze)) as http:
         client = EngineClient(EngineSettings(base_url="https://engine.example.test"), http)
         for requested in ("example-chat", "provider-chat", "second-provider"):
             handler = StreamHandler(client)
@@ -151,7 +152,7 @@ async def test_one_resolution_drives_permissions_policy_and_final_provider_model
         assert SECRET not in str(request.headers) + request.content.decode()
         return httpx.Response(200, json=segment_reply(engine_reply))
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(analyze)) as http:
+    async with mock_http_session(transport=httpx.MockTransport(analyze)) as http:
         client = EngineClient(EngineSettings(base_url="https://engine.example.test"), http)
         handler = StreamHandler(client)
         original = headers(
@@ -991,7 +992,7 @@ async def test_attachment_conversion_uses_the_same_alias_selection(admission, en
 
     engine_client = EngineClient(
         EngineSettings(base_url="https://engine.example.test"),
-        httpx.AsyncClient(transport=httpx.MockTransport(analyze)),
+        mock_http_session(transport=httpx.MockTransport(analyze)),
     )
     admission["destination_policy"]["document_modes"]["example-chat"] = "extract-text"
     admission["destination_policy"]["face_protection"]["example-chat"] = True
@@ -1144,7 +1145,7 @@ async def test_v5_notice_identity_uses_neurwerk_key_and_existing_cache(
         assert SECRET not in str(request.url) + str(request.headers)
         return httpx.Response(200, json=DEFAULT_PREFERENCES.model_dump())
 
-    async with httpx.AsyncClient(
+    async with mock_http_session(
         transport=httpx.MockTransport(lookup), base_url="https://studio.example.test"
     ) as http:
         preferences = NoticePreferencesClient(
