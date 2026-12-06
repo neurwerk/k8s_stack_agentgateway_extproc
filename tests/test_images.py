@@ -856,7 +856,8 @@ async def test_v3_image_dispatch(  # noqa: C901
     if transformed and not structured:
         assert "neurwerk: PII policy applied; extracted text forwarded without images." in response
         if face_action == "reroute":
-            assert "images withheld; extracted text forwarded to approved local model" in response
+            expected = "images withheld; extracted text forwarded to approved self-hosted model"
+            assert expected in response
             assert "images forwarded" not in response
     if not pii and not bypass:
         headers = next(

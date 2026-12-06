@@ -202,7 +202,9 @@ class ModelDestinationPolicy(DestinationModel):
                 or self.image_mode(model) != "forward-normalized"
                 or self.image_forwarding.get(model) != "pii-unchecked"
             ):
-                raise ValueError("PDF rendering requires local unchecked image forwarding")  # noqa: TRY003
+                raise ValueError(  # noqa: TRY003
+                    "PDF rendering requires unchecked forwarding to a self-hosted model"
+                )
             mode = self.attachment_modes.get(model, "block")
             forwarding = self.image_forwarding.get(model, "none")
             face = self.protects_faces(model)
@@ -225,7 +227,9 @@ class ModelDestinationPolicy(DestinationModel):
             if forwarding != "none" and mode not in {"process", "extract"}:
                 raise ValueError("image forwarding requires processing")  # noqa: TRY003
             if forwarding == "pii-unchecked" and (face or not self.local_models.get(model, False)):
-                raise ValueError("unchecked images require an unprotected concrete local route")  # noqa: TRY003
+                raise ValueError(  # noqa: TRY003
+                    "unchecked images require an unprotected concrete self-hosted route"
+                )
             if self.contract_version in {4, "4.1"} and forwarding == "pii-unchecked" and pii:
                 raise ValueError("unchecked images require text PII to be disabled")  # noqa: TRY003
             if (
@@ -233,7 +237,7 @@ class ModelDestinationPolicy(DestinationModel):
                 and forwarding == "pii-unchecked"
                 and not self.image_models.get(model, False)
             ):
-                raise ValueError("unchecked images require a proven local image model")  # noqa: TRY003
+                raise ValueError("unchecked images require a proven self-hosted image model")  # noqa: TRY003
             if forwarding == "if-policy-allows" and self.contract_version not in {3, 4, "4.1"}:
                 raise ValueError("policy-aware images require contract version three")  # noqa: TRY003
             if forwarding in {"if-no-pii-detected", "if-policy-allows"} and not (pii and face):

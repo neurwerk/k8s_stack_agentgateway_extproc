@@ -421,7 +421,7 @@ class EngineReply(EngineModel):
             raise ValueError("non-blocked engine replies must include request")  # noqa: TRY003
         if self.decision == "reroute":
             if self.route_class is None or self.remote_allowed or "reroute" not in actions:
-                raise ValueError("rerouted replies require a trusted local route")  # noqa: TRY003
+                raise ValueError("rerouted replies require a trusted self-hosted route")  # noqa: TRY003
         elif self.decision == "pass":
             if not self.remote_allowed or self.reversal or actions - {"pass"}:
                 raise ValueError("pass replies contain action or routing data")  # noqa: TRY003

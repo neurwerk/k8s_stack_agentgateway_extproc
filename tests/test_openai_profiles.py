@@ -652,7 +652,7 @@ async def test_local_reroute_stabilizes_chat_created_and_emits_notice(
     assert "Jane Doe" in text
     assert REVERSIBLE_TOKEN not in text
     assert text.count("PII protection notice — powered by neurwerk") == 1
-    assert "Effective route: `local`." in text
+    assert "Effective route: self-hosted model." in text
 
 
 @pytest.mark.parametrize("normalize", [None, False, True])
