@@ -55,7 +55,8 @@ def render_report(
             "Routing includes a cached policy decision; entity rows describe the current request."
         )
     if decision == "reroute" and route_class and preferences.show_reroutes:
-        lines.append(f"Effective route: `{route_class}`.")
+        route_label = "self-hosted model" if route_class == "local" else f"`{route_class}`"
+        lines.append(f"Effective route: {route_label}.")
     if rows:
         lines.extend(
             [
@@ -111,9 +112,10 @@ def _request_cell(row: PIIReportRow, *, blocked: bool, images_forwarded: bool | 
         if row.action == "reroute":
             if images_forwarded is False:
                 return (
-                    f"{prefix}; images withheld; extracted text forwarded to approved local model"
+                    f"{prefix}; images withheld; extracted text forwarded to approved "
+                    "self-hosted model"
                 )
-            return f"{prefix}; images forwarded to approved local model without masking"
+            return f"{prefix}; images forwarded to approved self-hosted model without masking"
         if row.action == "text-only":
             return f"{prefix}; all request images withheld; extracted text only"
         return f"{prefix}; images blocked"
