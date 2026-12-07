@@ -17,18 +17,16 @@ from agentgateway_extproc.lib.pipeline.guard import GuardStreamStripper, strip_g
 from agentgateway_extproc.lib.pipeline.openai_response import OpenAIStreamValidator
 from agentgateway_extproc.lib.pipeline.sse import SseDecoder
 from agentgateway_extproc.models.exceptions import GatewayPolicyError, InvalidReversalError
+from agentgateway_extproc.models.types import RESERVED_PLACEHOLDER_PREFIX_RE
 
 
 class CopilotDiagnosticStream:
     """Stream plain text; release a proposed tool call only after a valid terminal and EOF."""
 
-    def __init__(
-        self, reversal: dict[str, str], model: str, max_calls: int, prior_call: str | None
-    ) -> None:
+    def __init__(self, reversal: dict[str, str], model: str, max_calls: int) -> None:
         """Bind validated response coordinates and reversal to this request."""
-        self._profile = OpenAIStreamValidator("chat", max_tool_calls=min(1, max_calls))
+        self._profile = OpenAIStreamValidator("chat", max_tool_calls=max_calls)
         self._model = model
-        self._prior_call = prior_call
         self._reversal = reversal
         self._text = PlaceholderStreamRewriter(reversal)
         self._guard = GuardStreamStripper()
@@ -72,6 +70,7 @@ class CopilotDiagnosticStream:
             or not payload["id"].isascii()
             or not payload["id"].replace("-", "").isalnum()
             or len(payload["choices"]) != 1
+            or RESERVED_PLACEHOLDER_PREFIX_RE.search(payload.get("system_fingerprint") or "")
         ):
             raise InvalidReversalError
         choice = payload["choices"][0]
@@ -86,7 +85,9 @@ class CopilotDiagnosticStream:
         finished = choice["finish_reason"] is not None
         if finished and bool(self._profile.tools) != (choice["finish_reason"] == "tool_calls"):
             raise InvalidReversalError
-        guarded = self._guard.feed(delta.get("content") or "", final=finished)
+        guarded = self._guard.feed(
+            delta.get("content") or "", final=finished, allow_literal_lt=True
+        )
         rendered, _, misses = self._text.feed(guarded, final=finished, allow_literal_tail=True)
         if misses:
             raise InvalidReversalError
@@ -99,10 +100,7 @@ class CopilotDiagnosticStream:
         function = tool.get("function") or {}
         if (
             tool["index"] != 0
-            or (
-                tool.get("id") is not None
-                and (not CALL_ID.fullmatch(tool["id"]) or tool["id"] == self._prior_call)
-            )
+            or (tool.get("id") is not None and not CALL_ID.fullmatch(tool["id"]))
             or function.get("name") not in {None, TOOL_NAME}
         ):
             raise InvalidReversalError

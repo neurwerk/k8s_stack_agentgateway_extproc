@@ -263,12 +263,17 @@ async def process_copilot_request(
         handler.copilot_stream = CopilotCompletionStream(handler.reversal_map, data["n"])
     else:
         if isinstance(reply.request, EngineChatRequest) and reply.request.tools:
+            prior_call = verify_call_linkage(reply.request)
+            handler.max_tool_calls_per_response = (
+                0 if prior_call is not None else min(1, handler.max_tool_calls_per_response)
+            )
             handler.copilot_stream = CopilotDiagnosticStream(
                 handler.reversal_map,
                 request.model,
                 handler.max_tool_calls_per_response,
-                verify_call_linkage(reply.request),
             )
+        else:
+            handler.max_tool_calls_per_response = 0
         data = inject_guard_instruction(reply.request).model_dump(exclude_unset=True)
         for index in cache_breakpoints:
             data["messages"][index + 1]["copilot_cache_control"] = {"type": "ephemeral"}

@@ -54,7 +54,7 @@ class GuardStreamStripper:
         """Initialize the bounded possible-marker suffix."""
         self._pending = ""
 
-    def feed(self, text: str, *, final: bool = False) -> str:
+    def feed(self, text: str, *, final: bool = False, allow_literal_lt: bool = False) -> str:
         """Return safe output while retaining a possible guard prefix."""
         pending = self._pending + text
         output: list[str] = []
@@ -71,6 +71,9 @@ class GuardStreamStripper:
         else:
             self._pending = ""
         if final and self._pending:
+            if allow_literal_lt and self._pending == "<":
+                self._pending = ""
+                return "".join(output) + "<"
             raise InvalidReversalError(  # noqa: TRY003
                 "response ended with an incomplete guard instruction"
             )

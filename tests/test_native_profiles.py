@@ -873,7 +873,7 @@ async def test_copilot_get_errors_result_streams_restored_text(diagnostic_turn, 
     pieces = []
     for text, finish in [
         ("Checked " + REVERSIBLE_TOKEN[:12], None),
-        (REVERSIBLE_TOKEN[12:], "stop"),
+        (REVERSIBLE_TOKEN[12:] + " <", "stop"),
     ]:
         frame = diagnostic_chunk({"content": text}, finish, include_metadata=not finish)
         if finish:
@@ -891,7 +891,64 @@ async def test_copilot_get_errors_result_streams_restored_text(diagnostic_turn, 
             assert chunk["choices"][0]["logprobs"] is None
         if finish:
             assert events[-1].data == "[DONE]"
-    assert pieces == ["Checked ", "Jane Doe"]
+    assert pieces == ["Checked ", "Jane Doe <"]
+
+
+@pytest.mark.parametrize("failure", ["fingerprint", "partial_guard", "second_call"])
+async def test_copilot_diagnostic_stream_denies_invalid_frame(
+    failure, diagnostic_turn, native_engine
+):
+    admission, headers, payload = diagnostic_turn
+    client, _ = native_engine
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    await handler.handle(body_request(encoded(payload), policy=admission))
+    await handler.handle(response_headers("text/event-stream", policy=admission))
+    if failure == "second_call":
+        call = {
+            "index": 0,
+            "id": "call_fresh",
+            "type": "function",
+            "function": {"name": "get_errors", "arguments": "{}"},
+        }
+        frame = diagnostic_chunk({"tool_calls": [call]})
+    elif failure == "partial_guard":
+        frame = diagnostic_chunk({"content": "<NEURWERK_PII_GUARD>"}, "stop")
+    else:
+        frame = diagnostic_chunk({"content": "ok"}, include_metadata=True).replace(
+            b"fp_1234", REVERSIBLE_TOKEN.encode()
+        )
+    with pytest.raises(InvalidReversalError):
+        await handler.handle(response_body(frame, end_of_stream=False, policy=admission))
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_copilot_no_tool_request_denies_tool_response(stream, engine_client):
+    admission, headers = copilot_route("chat")
+    handler = StreamHandler(engine_client)
+    await handler.handle(header_request(headers, policy=admission))
+    request = {
+        "model": "provider-chat",
+        "messages": [{"role": "user", "content": "Jane Doe"}],
+        "stream": stream,
+    }
+    await handler.handle(body_request(encoded(request), policy=admission))
+    media_type = "text/event-stream" if stream else "application/json"
+    await handler.handle(response_headers(media_type, policy=admission))
+    call = {
+        "id": "call_fresh",
+        "type": "function",
+        "function": {"name": "get_errors", "arguments": "{}"},
+    }
+    if stream:
+        frame = diagnostic_chunk({"tool_calls": [call | {"index": 0}]})
+    else:
+        result = json.loads((FIXTURES / "openai-chat-response.json").read_text())
+        result["choices"][0]["message"]["tool_calls"] = [call]
+        result["choices"][0]["finish_reason"] = "tool_calls"
+        frame = encoded(result)
+    with pytest.raises(InvalidReversalError, match="tool call limit"):
+        await handler.handle(response_body(frame, end_of_stream=not stream, policy=admission))
 
 
 @pytest.mark.parametrize("failure", [None, "unknown_key", "wrong_tool", "no_done", "unknown_token"])
