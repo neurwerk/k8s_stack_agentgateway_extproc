@@ -17,7 +17,11 @@ from agentgateway_extproc.lib.pipeline.guard import GUARD_INSTRUCTION
 from agentgateway_extproc.lib.pipeline.mcp_sources import source_marker
 from agentgateway_extproc.lib.pipeline.sse import SseDecoder
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
-from agentgateway_extproc.models.exceptions import GatewayPolicyError, TrustedMetadataError
+from agentgateway_extproc.models.exceptions import (
+    GatewayPolicyError,
+    InvalidReversalError,
+    TrustedMetadataError,
+)
 
 from .conftest import (
     REVERSIBLE_TOKEN,
@@ -730,6 +734,277 @@ def copilot_route(kind):
         "editor-version": "vscode/1.123.4",
     }
     return admission, headers
+
+
+@pytest.fixture
+def diagnostic_turn():
+    # vscode-copilot-chat 5863f5a: getErrorsTool.tsx, toolCallingLoop.ts,
+    # createCapiRequestBody/rawMessageToCAPI and locked prompt-tsx openaiConvert.js.
+    admission, headers = copilot_route("chat")
+    payload = json.loads((FIXTURES / "copilot-get-errors-request.json").read_text())
+    admission["model_bindings"]["example-chat"]["upstream_model"] = payload["model"]
+    return admission, headers, payload
+
+
+@pytest.mark.parametrize(
+    "source", ["user", "definition", "schema", "arguments", "result", "assistant"]
+)
+async def test_copilot_get_errors_scans_each_native_source(source, diagnostic_turn, native_engine):
+    admission, headers, payload = diagnostic_turn
+    function = payload["tools"][0]["function"]
+    call = payload["messages"][2]["tool_calls"][0]
+    paths = function["parameters"]["properties"]["filePaths"]
+    if source != "user":
+        payload["messages"][1]["content"] = "Check the edited module."
+    if source == "arguments":
+        call["function"]["arguments"] = r'{"filePaths":["/workspace/Jane\u0020Doe.py"]}'
+    elif source != "user":
+        target, field = {
+            "definition": (function, "description"),
+            "schema": (paths, "description"),
+            "result": (payload["messages"][3], "content"),
+            "assistant": (payload["messages"][2], "content"),
+        }[source]
+        target[field] += " Jane Doe"
+    client, calls = native_engine
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    result = await handler.handle(body_request(encoded(payload), policy=admission))
+    assert result is not None and result.HasField("request_body")
+    assert len(calls) == 1 and calls[0]["scope"] == "request" and calls[0]["text_pii_enabled"]
+    submitted = [part["text"] for part in calls[0]["segments"]]
+    arguments = json.loads(call["function"]["arguments"])
+    assert submitted == [
+        *(m["content"] for m in payload["messages"][:3]),
+        *arguments["filePaths"],
+        payload["messages"][3]["content"],
+        call["id"],
+        function["description"],
+        paths["description"],
+    ]
+    assert sum("Jane Doe" in s for s in submitted) == 1
+    wire = json.loads(result.request_body.response.body_mutation.body)
+    assert "Jane Doe" not in str(wire)
+    expected = json.loads(json.dumps(payload).replace("Jane Doe", REVERSIBLE_TOKEN))
+    restored_function = wire["messages"][3]["tool_calls"][0]["function"]
+    restored_function["arguments"] = json.loads(restored_function["arguments"])
+    expected["messages"][2]["tool_calls"][0]["function"]["arguments"] = json.loads(
+        json.dumps(arguments).replace("Jane Doe", REVERSIBLE_TOKEN)
+    )
+    expected["messages"].insert(0, {"role": "system", "content": GUARD_INSTRUCTION})
+    assert wire == expected
+
+
+async def test_copilot_get_errors_sensitive_call_id_cannot_dispatch(
+    diagnostic_turn, native_engine, engine_reply
+):
+    admission, headers, payload = diagnostic_turn
+    engine_reply["reversal"][REVERSIBLE_TOKEN] = payload["messages"][-1]["tool_call_id"]
+    client, calls = native_engine
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    with pytest.raises(GatewayPolicyError) as denied:
+        await handler.handle(body_request(encoded(payload), policy=admission))
+    assert denied.value.code == "permission_denied"
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        (("metadata",), {"source": "private"}),
+        (("tools", 0, "function", "name"), "run_command"),
+        (("tools", 0, "function", "parameters", "$ref"), "private"),
+        (
+            ("tools", 0, "function", "parameters", "properties", "filePaths", "items", "enum"),
+            ["private"],
+        ),
+        (
+            ("messages", 2, "tool_calls", 0, "function", "arguments"),
+            '{"filePaths":[],"hidden":"private"}',
+        ),
+        (
+            ("messages", 2, "tool_calls", 0, "function", "arguments"),
+            '{"filePaths":[],"filePaths":[]}',
+        ),
+        (("messages", 2, "tool_calls", 0, "function", "name"), "other"),
+        (("messages", 3, "tool_call_id"), "call_other"),
+        (("messages", 3, "copilot_references"), [{"file": "private"}]),
+        (("messages", 3, "copilot_cache_control"), {"type": "ephemeral", "context": "private"}),
+    ],
+)
+async def test_copilot_get_errors_rejects_unreviewed_body(
+    path, value, diagnostic_turn, native_engine
+):
+    admission, headers, payload = diagnostic_turn
+    parent = payload
+    for key in path[:-1]:
+        parent = parent[key]
+    parent[path[-1]] = value
+    client, calls = native_engine
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    with pytest.raises(GatewayPolicyError):
+        await handler.handle(body_request(encoded(payload), policy=admission))
+    assert not calls
+
+
+def diagnostic_chunk(delta, finish=None, *, include_metadata=False):
+    chunk = {
+        "id": "chatcmpl-synthetic",
+        "model": "gpt-4.1",
+        "created": 1234,
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+    }
+    if include_metadata:
+        chunk["system_fingerprint"] = "fp_1234"
+        chunk["choices"][0]["logprobs"] = None
+    return b"data: " + encoded(chunk) + b"\n\n"
+
+
+async def test_copilot_get_errors_result_streams_restored_text(diagnostic_turn, native_engine):
+    admission, headers, payload = diagnostic_turn
+    client, _ = native_engine
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    await handler.handle(body_request(encoded(payload), policy=admission))
+    await handler.handle(response_headers("text/event-stream", policy=admission))
+    pieces = []
+    for text, finish in [
+        ("Checked " + REVERSIBLE_TOKEN[:12], None),
+        (REVERSIBLE_TOKEN[12:] + " <", "stop"),
+    ]:
+        frame = diagnostic_chunk({"content": text}, finish, include_metadata=not finish)
+        if finish:
+            frame += b"data: [DONE]\n\n"
+        res = await handler.handle(
+            response_body(frame, end_of_stream=bool(finish), policy=admission)
+        )
+        assert res is not None
+        emitted = res.response_body.response.body_mutation.streamed_response.body
+        events = SseDecoder().feed(emitted.decode(), final=True)
+        chunk = json.loads(events[0].data)
+        pieces.append(chunk["choices"][0]["delta"]["content"])
+        if not finish:
+            assert chunk["system_fingerprint"] == "fp_1234"
+            assert chunk["choices"][0]["logprobs"] is None
+        if finish:
+            assert events[-1].data == "[DONE]"
+    assert pieces == ["Checked ", "Jane Doe <"]
+
+
+@pytest.mark.parametrize("failure", ["fingerprint", "partial_guard", "second_call"])
+async def test_copilot_diagnostic_stream_denies_invalid_frame(
+    failure, diagnostic_turn, native_engine
+):
+    admission, headers, payload = diagnostic_turn
+    client, _ = native_engine
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    await handler.handle(body_request(encoded(payload), policy=admission))
+    await handler.handle(response_headers("text/event-stream", policy=admission))
+    if failure == "second_call":
+        call = {
+            "index": 0,
+            "id": "call_fresh",
+            "type": "function",
+            "function": {"name": "get_errors", "arguments": "{}"},
+        }
+        frame = diagnostic_chunk({"tool_calls": [call]})
+    elif failure == "partial_guard":
+        frame = diagnostic_chunk({"content": "<NEURWERK_PII_GUARD>"}, "stop")
+    else:
+        frame = diagnostic_chunk({"content": "ok"}, include_metadata=True).replace(
+            b"fp_1234", REVERSIBLE_TOKEN.encode()
+        )
+    with pytest.raises(InvalidReversalError):
+        await handler.handle(response_body(frame, end_of_stream=False, policy=admission))
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_copilot_no_tool_request_denies_tool_response(stream, engine_client):
+    admission, headers = copilot_route("chat")
+    handler = StreamHandler(engine_client)
+    await handler.handle(header_request(headers, policy=admission))
+    request = {
+        "model": "provider-chat",
+        "messages": [{"role": "user", "content": "Jane Doe"}],
+        "stream": stream,
+    }
+    await handler.handle(body_request(encoded(request), policy=admission))
+    media_type = "text/event-stream" if stream else "application/json"
+    await handler.handle(response_headers(media_type, policy=admission))
+    call = {
+        "id": "call_fresh",
+        "type": "function",
+        "function": {"name": "get_errors", "arguments": "{}"},
+    }
+    if stream:
+        frame = diagnostic_chunk({"tool_calls": [call | {"index": 0}]})
+    else:
+        result = json.loads((FIXTURES / "openai-chat-response.json").read_text())
+        result["choices"][0]["message"]["tool_calls"] = [call]
+        result["choices"][0]["finish_reason"] = "tool_calls"
+        frame = encoded(result)
+    with pytest.raises(InvalidReversalError, match="tool call limit"):
+        await handler.handle(response_body(frame, end_of_stream=not stream, policy=admission))
+
+
+@pytest.mark.parametrize("failure", [None, "unknown_key", "wrong_tool", "no_done", "unknown_token"])
+async def test_copilot_get_errors_stream_waits_for_valid_call(
+    failure, diagnostic_turn, native_engine
+):
+    admission, headers, payload = diagnostic_turn
+    # First turn: advertise just the diagnostic tool; receive a proposed call, never execute it.
+    payload["messages"] = payload["messages"][:2]
+    payload["messages"][1]["content"] = "Check the module for Jane Doe."
+    client, _ = native_engine
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    request = await handler.handle(body_request(encoded(payload), policy=admission))
+    assert request is not None and request.HasField("request_body")
+    await handler.handle(response_headers("text/event-stream", policy=admission))
+    name = "other" if failure == "wrong_tool" else "get_errors"
+    identity = {"index": 0, "type": "function", "id": "call_abc123"}
+    fragment = {"name": name, "arguments": '{"filePaths":["/workspace/' + REVERSIBLE_TOKEN[:12]}
+
+    async def send(frame, end=False):
+        reply = await handler.handle(response_body(frame, end_of_stream=end, policy=admission))
+        assert reply is not None
+        return reply.response_body.response.body_mutation.streamed_response.body
+
+    first = diagnostic_chunk(
+        {"tool_calls": [identity | {"function": fragment}]}, include_metadata=True
+    )
+    if failure == "wrong_tool":
+        with pytest.raises(InvalidReversalError):
+            await send(first)
+        return
+    assert not await send(first)
+    tail = REVERSIBLE_TOKEN[12:] if failure != "unknown_token" else "unknown>"
+    suffix = '","extra"]}' if failure is None else '"]}'
+    if failure == "unknown_key":
+        suffix = '"],"other":"unknown"}'
+    assert not await send(
+        diagnostic_chunk({"tool_calls": [{"index": 0, "function": {"arguments": tail + suffix}}]})
+    )
+    assert not await send(diagnostic_chunk({}, "tool_calls"))
+    terminal = b"" if failure == "no_done" else b"data: [DONE]\n\n"
+    if failure:
+        with pytest.raises((InvalidReversalError, ValueError)):
+            await send(terminal, end=True)
+        return
+    events = SseDecoder().feed((await send(terminal, end=True)).decode(), final=True)
+    assert events[-1].data == "[DONE]"
+    first_chunk = json.loads(events[0].data)
+    assert first_chunk["system_fingerprint"] == "fp_1234"
+    assert first_chunk["choices"][0]["logprobs"] is None
+    calls = [json.loads(e.data)["choices"][0]["delta"]["tool_calls"][0] for e in events[:2]]
+    assert calls[0]["id"] == identity["id"] and calls[0]["function"]["name"] == name
+    assert json.loads("".join(c["function"]["arguments"] for c in calls)) == {
+        "filePaths": ["/workspace/Jane Doe", "extra"]
+    }
 
 
 def inline_request():

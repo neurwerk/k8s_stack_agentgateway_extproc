@@ -12,6 +12,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from agentgateway_extproc.gen import ext_proc_pb2
 from agentgateway_extproc.lib.masking.reversal import placeholder_entity_prefixes
 from agentgateway_extproc.lib.pipeline.copilot_stream import CopilotCompletionStream
+from agentgateway_extproc.lib.pipeline.copilot_tool_stream import CopilotDiagnosticStream
+from agentgateway_extproc.lib.pipeline.copilot_tools import (
+    diagnostic_conversation,
+    separate_cache_breakpoints,
+    verify_call_linkage,
+)
 from agentgateway_extproc.lib.pipeline.guard import inject_guard_instruction
 from agentgateway_extproc.lib.pipeline.mcp_sources import collect_sources
 from agentgateway_extproc.lib.pipeline.profiles import (
@@ -145,14 +151,17 @@ def _validate_message(message: object, kind: Literal["chat", "responses"]) -> No
 
 def _parse(
     payload: object, kind: ModelRequestKind, path: str
-) -> EngineChatRequest | EngineResponsesRequest:
+) -> tuple[EngineChatRequest | EngineResponsesRequest, list[int]]:
     try:
         if kind == "completion":
-            return _inline_projection(payload, copilot_engine_id(path))
+            return _inline_projection(payload, copilot_engine_id(path)), []
+        if kind == "chat" and isinstance(payload, dict) and payload.get("tools"):
+            conversation, marks = separate_cache_breakpoints(payload)
+            return diagnostic_conversation(conversation), marks
         if kind == "chat" and isinstance(payload, dict) and "prediction" in payload:
-            return _predicted_conversation(payload)
+            return _predicted_conversation(payload), []
         if kind == "chat" or kind == "responses":
-            return _conversation(payload, kind)
+            return _conversation(payload, kind), []
     except (ValueError, TypeError):
         # Validation locations may contain caller-controlled keys.
         raise GatewayPolicyError("invalid_request") from None
@@ -194,7 +203,7 @@ async def process_copilot_request(
     if admission is None:
         raise GatewayPolicyError("permission_denied")
     kind = model_profile(admission).request_kind
-    request = _parse(payload, kind, handler.request_headers[":path"])
+    request, cache_breakpoints = _parse(payload, kind, handler.request_headers[":path"])
     context = handler.request_context = admission.resolve_model(request.model)
     if (
         request.model != context.resolved_model
@@ -253,7 +262,21 @@ async def process_copilot_request(
         ]["arguments"]
         handler.copilot_stream = CopilotCompletionStream(handler.reversal_map, data["n"])
     else:
+        if isinstance(reply.request, EngineChatRequest) and reply.request.tools:
+            prior_call = verify_call_linkage(reply.request)
+            handler.max_tool_calls_per_response = (
+                0 if prior_call is not None else min(1, handler.max_tool_calls_per_response)
+            )
+            handler.copilot_stream = CopilotDiagnosticStream(
+                handler.reversal_map,
+                request.model,
+                handler.max_tool_calls_per_response,
+            )
+        else:
+            handler.max_tool_calls_per_response = 0
         data = inject_guard_instruction(reply.request).model_dump(exclude_unset=True)
+        for index in cache_breakpoints:
+            data["messages"][index + 1]["copilot_cache_control"] = {"type": "ephemeral"}
         if kind == "chat" and isinstance(payload, dict) and "prediction" in payload:
             data["prediction"] = {"type": "content", "content": data["messages"].pop()["content"]}
         handler.guard_injected = True
