@@ -67,7 +67,7 @@ class CopilotDiagnosticStream:
 
     def _transform(self, payload: dict[str, Any]) -> None:
         if (
-            payload.keys() != {"id", "object", "model", "created", "choices"}
+            payload.keys() - {"id", "object", "model", "created", "choices", "system_fingerprint"}
             or payload["model"] != self._model
             or not payload["id"].isascii()
             or not payload["id"].replace("-", "").isalnum()
@@ -77,7 +77,7 @@ class CopilotDiagnosticStream:
         choice = payload["choices"][0]
         delta = choice["delta"]
         if (
-            choice.keys() != {"index", "delta", "finish_reason"}
+            choice.keys() - {"index", "delta", "finish_reason", "logprobs"}
             or choice["index"] != 0
             or delta.keys() - {"role", "content", "tool_calls"}
             or (self._profile.tools and delta.get("content"))

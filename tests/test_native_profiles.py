@@ -849,7 +849,7 @@ async def test_copilot_get_errors_rejects_unreviewed_body(
     assert not calls
 
 
-def diagnostic_chunk(delta, finish=None):
+def diagnostic_chunk(delta, finish=None, *, include_metadata=False):
     chunk = {
         "id": "chatcmpl-synthetic",
         "model": "gpt-4.1",
@@ -857,6 +857,9 @@ def diagnostic_chunk(delta, finish=None):
         "object": "chat.completion.chunk",
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
     }
+    if include_metadata:
+        chunk["system_fingerprint"] = "fp_1234"
+        chunk["choices"][0]["logprobs"] = None
     return b"data: " + encoded(chunk) + b"\n\n"
 
 
@@ -872,7 +875,7 @@ async def test_copilot_get_errors_result_streams_restored_text(diagnostic_turn, 
         ("Checked " + REVERSIBLE_TOKEN[:12], None),
         (REVERSIBLE_TOKEN[12:], "stop"),
     ]:
-        frame = diagnostic_chunk({"content": text}, finish)
+        frame = diagnostic_chunk({"content": text}, finish, include_metadata=not finish)
         if finish:
             frame += b"data: [DONE]\n\n"
         res = await handler.handle(
@@ -881,7 +884,11 @@ async def test_copilot_get_errors_result_streams_restored_text(diagnostic_turn, 
         assert res is not None
         emitted = res.response_body.response.body_mutation.streamed_response.body
         events = SseDecoder().feed(emitted.decode(), final=True)
-        pieces.append(json.loads(events[0].data)["choices"][0]["delta"]["content"])
+        chunk = json.loads(events[0].data)
+        pieces.append(chunk["choices"][0]["delta"]["content"])
+        if not finish:
+            assert chunk["system_fingerprint"] == "fp_1234"
+            assert chunk["choices"][0]["logprobs"] is None
         if finish:
             assert events[-1].data == "[DONE]"
     assert pieces == ["Checked ", "Jane Doe"]
@@ -910,7 +917,9 @@ async def test_copilot_get_errors_stream_waits_for_valid_call(
         assert reply is not None
         return reply.response_body.response.body_mutation.streamed_response.body
 
-    first = diagnostic_chunk({"tool_calls": [identity | {"function": fragment}]})
+    first = diagnostic_chunk(
+        {"tool_calls": [identity | {"function": fragment}]}, include_metadata=True
+    )
     if failure == "wrong_tool":
         with pytest.raises(InvalidReversalError):
             await send(first)
@@ -931,6 +940,9 @@ async def test_copilot_get_errors_stream_waits_for_valid_call(
         return
     events = SseDecoder().feed((await send(terminal, end=True)).decode(), final=True)
     assert events[-1].data == "[DONE]"
+    first_chunk = json.loads(events[0].data)
+    assert first_chunk["system_fingerprint"] == "fp_1234"
+    assert first_chunk["choices"][0]["logprobs"] is None
     calls = [json.loads(e.data)["choices"][0]["delta"]["tool_calls"][0] for e in events[:2]]
     assert calls[0]["id"] == identity["id"] and calls[0]["function"]["name"] == name
     assert json.loads("".join(c["function"]["arguments"] for c in calls)) == {
