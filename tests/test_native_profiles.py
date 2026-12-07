@@ -942,6 +942,7 @@ async def test_copilot_claimed_mask_without_changed_text_denies_dispatch(
     [
         ("Jane Doe", "Jane Doe", f"Jane Doe {REVERSIBLE_TOKEN}", False),
         ("Jane Doe", "Jane Doe / Jane Doe", f"Jane Doe / {REVERSIBLE_TOKEN}", True),
+        ("Jane Doe", "Jane Jane DoeDoe", f"Jane {REVERSIBLE_TOKEN}Doe", True),
         ("PERSON", "PERSON", REVERSIBLE_TOKEN, True),
     ],
 )
