@@ -48,6 +48,8 @@ async def process_native_request(  # noqa: C901
     if admission is None:
         raise TrustedMetadataError
     kind = model_profile(admission).request_kind
+    if kind not in {"anthropic", "google"}:
+        raise GatewayPolicyError("unsupported_feature")
     try:
         request = parse_request(payload, kind=kind)
     except UnsupportedFeatureError:

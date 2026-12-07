@@ -701,3 +701,204 @@ async def test_native_api_mount_keeps_upstream_path_rewrite_with_gateway(
         h.header.key == ":path" for h in reply.request_body.response.header_mutation.set_headers
     )
     assert len(calls) == 1
+
+
+def copilot_route(kind):
+    admission = json.loads((FIXTURES / "admission-v6.json").read_text())
+    admission["request_context"].update(
+        entry_mode="forward_proxy",
+        provider_id="github-copilot",
+        binding_id=f"copilot-{kind}",
+        protocol_profile=f"github-copilot-{kind}-v1",
+        credential_context_version="1",
+        credential_id="synthetic-key-id",
+        credential_kind="personal",
+    )
+    headers = {
+        ":path": {
+            "inline": "/v1/engines/provider-chat/completions",
+            "chat": "/chat/completions",
+            "responses": "/responses",
+        }[kind],
+        "authorization": "Bearer tid=synthetic;exp=123:signature",
+        "proxy-authorization": "Basic synthetic",
+        "x-workspace-context": "uninspected synthetic context",
+        "editor-version": "vscode/1.123.4",
+    }
+    return admission, headers
+
+
+def inline_request():
+    return {
+        "prompt": "pre",
+        "suffix": "suffix Jane Doe",
+        "extra": {"language": "python", "context": ["other", "context Jane Doe"]},
+        "max_tokens": 64,
+        "temperature": 0.1,
+        "top_p": 1,
+        "n": 1,
+        "stop": ["\n"],
+        "nwo": "org/repo",
+        "stream": True,
+    }
+
+
+async def test_copilot_inline_masks_all_strings_and_restores_split_completion(
+    native_engine, caplog
+):
+    client, calls = native_engine
+    admission, headers = copilot_route("inline")
+    handler = StreamHandler(client, Settings(log_level="DEBUG", error_log_level="debug"))
+    header_result = await handler.handle(header_request(headers, policy=admission))
+    assert header_result is not None
+    removed = set(header_result.request_headers.response.header_mutation.remove_headers)
+    assert {"proxy-authorization", "x-workspace-context"} <= removed
+    assert removed.isdisjoint({"authorization", "editor-version"})
+    payload = inline_request()
+    result = await handler.handle(body_request(encoded(payload), policy=admission))
+    assert result is not None and result.HasField("request_body")
+    wire = json.loads(result.request_body.response.body_mutation.body)
+    assert {s["text"] for s in calls[0]["segments"]} == {
+        "pre",
+        "suffix Jane Doe",
+        "python",
+        "other",
+        "context Jane Doe",
+        "\n",
+        "org/repo",
+    }
+    assert calls[0]["scope"] == "request" and calls[0]["text_pii_enabled"]
+    assert calls[0]["destination_model"] == "example-chat"
+    assert wire == {
+        **payload,
+        "suffix": f"suffix {REVERSIBLE_TOKEN}",
+        "extra": {**payload["extra"], "context": ["other", f"context {REVERSIBLE_TOKEN}"]},
+    }
+    assert handler.request_context is not None
+    assert handler.request_context.request_text_inspection == "scanned"
+    assert handler.request_context.requested_model == "provider-chat"
+    assert handler.request_context.destination_id == "example-chat"
+    assert handler.request_diagnostic is None
+    await handler.handle(response_headers("text/event-stream", policy=admission))
+    emitted = []
+    for text, reason in [(REVERSIBLE_TOKEN[:12], None), (REVERSIBLE_TOKEN[12:], "stop")]:
+        frame = {"choices": [{"text": text, "index": 0, "finish_reason": reason}]}
+        chunk = b"data: " + encoded(frame) + b"\n\n" + (b"data: [DONE]\n\n" if reason else b"")
+        res = await handler.handle(
+            response_body(chunk, end_of_stream=bool(reason), policy=admission)
+        )
+        assert res is not None
+        emitted.append(res.response_body.response.body_mutation.streamed_response.body.decode())
+    events = SseDecoder().feed("".join(emitted), final=True)
+    assert [json.loads(e.data)["choices"][0]["text"] for e in events[:-1]] == ["", "Jane Doe"]
+    assert events[-1].data == "[DONE]" and not handler.reversal_map
+    assert "Jane Doe" not in caplog.text and headers["authorization"] not in caplog.text
+
+
+@pytest.mark.parametrize("kind", ["chat", "responses"])
+async def test_copilot_text_conversations_preserve_wire_model_and_response(kind, engine_client):
+    admission, headers = copilot_route(kind)
+    handler = StreamHandler(engine_client)
+    payload = (
+        {"messages": [{"role": "user", "content": "Jane Doe"}]}
+        if kind == "chat"
+        else {"input": "Jane Doe", "store": False, "include": ["reasoning.encrypted_content"]}
+    )
+    await handler.handle(header_request(headers, policy=admission))
+    result = await handler.handle(
+        body_request(encoded({**payload, "model": "provider-chat"}), policy=admission)
+    )
+    assert result is not None and result.HasField("request_body")
+    wire = json.loads(result.request_body.response.body_mutation.body)
+    assert wire["model"] == "provider-chat" and "Jane Doe" not in str(wire)
+    assert REVERSIBLE_TOKEN in str(wire)
+    await handler.handle(response_headers("application/json", policy=admission))
+    response = (FIXTURES / f"openai-{kind}-response.json").read_text()
+    res = await handler.handle(
+        response_body(response.replace("Jane Doe", REVERSIBLE_TOKEN).encode(), policy=admission)
+    )
+    assert res is not None
+    assert json.loads(
+        res.response_body.response.body_mutation.streamed_response.body
+    ) == json.loads(response)
+
+
+@pytest.mark.parametrize(
+    "kind,update",
+    [
+        ("inline", {"extra": {"context": [{"text": "private"}]}}),
+        ("inline", {"extra": {"context": ["safe"], "unreviewed": "private"}}),
+        ("inline", {"model": "provider-chat"}),
+        (
+            "chat",
+            {
+                "messages": [{"role": "user", "content": "ok"}],
+                "prediction": {"type": "content", "content": "private edit window"},
+            },
+        ),
+        (
+            "chat",
+            {"messages": [{"role": "user", "content": "ok", "copilot_references": ["private"]}]},
+        ),
+        ("responses", {"input": "ok", "metadata": {"source": "private"}}),
+        (
+            "responses",
+            {
+                "input": [
+                    {"role": "user", "content": [{"type": "input_image", "image_url": "private"}]}
+                ]
+            },
+        ),
+    ],
+)
+async def test_copilot_unknown_context_is_rejected_before_analysis(kind, update, native_engine):
+    client, calls = native_engine
+    admission, headers = copilot_route(kind)
+    payload = inline_request() if kind == "inline" else {"model": "provider-chat"}
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    with pytest.raises(GatewayPolicyError):
+        await handler.handle(body_request(encoded({**payload, **update}), policy=admission))
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "global",
+        "uninspected",
+        "trace",
+        "no-model-grant",
+        "canonical-id",
+        "query",
+        "generic-profile",
+        "no-bearer",
+    ],
+)
+async def test_copilot_requires_inspection_and_exact_native_authorization(change, native_engine):
+    client, calls = native_engine
+    admission, headers = copilot_route("inline")
+    ctx = admission["request_context"]
+    match change:
+        case "global":
+            ctx["provider_credential_source"] = "global"
+        case "uninspected":
+            admission["destination_policy"]["models"]["example-chat"] = False
+        case "trace":
+            admission["model_bindings"]["example-chat"]["content_tracing_enabled"] = True
+        case "no-model-grant":
+            ctx["permissions"] = ["llm:invoke"]
+        case "canonical-id":
+            headers[":path"] = "/v1/engines/example-chat/completions"
+        case "query":
+            headers[":path"] += "?context=private"
+        case "generic-profile":
+            ctx["protocol_profile"] = "openai-chat-completions-v1"
+            headers[":path"] = "/v1/chat/completions"
+        case "no-bearer":
+            del headers["authorization"]
+    handler = StreamHandler(client)
+    with pytest.raises(GatewayPolicyError):
+        await handler.handle(header_request(headers, policy=admission))
+        await handler.handle(body_request(encoded(inline_request()), policy=admission))
+    assert calls == []

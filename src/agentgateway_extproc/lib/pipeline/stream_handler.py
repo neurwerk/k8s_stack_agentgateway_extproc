@@ -25,7 +25,7 @@ from agentgateway_extproc.lib.pipeline.mcp import (
     McpUnsupportedFeatureError,
     validate_mcp_headers,
 )
-from agentgateway_extproc.lib.pipeline.profiles import header_value
+from agentgateway_extproc.lib.pipeline.profiles import header_value, is_copilot
 from agentgateway_extproc.lib.pipeline.profiles import request_headers as profile_request_headers
 from agentgateway_extproc.lib.pipeline.provider_errors import (
     MAX_PROVIDER_ERROR_BYTES,
@@ -64,6 +64,7 @@ from agentgateway_extproc.models.types import (
 )
 
 if TYPE_CHECKING:
+    from agentgateway_extproc.lib.pipeline.copilot_stream import CopilotCompletionStream
     from agentgateway_extproc.lib.pipeline.mcp import McpSseResponseProcessor
     from agentgateway_extproc.lib.pipeline.native_response import NativeSseProcessor
     from agentgateway_extproc.lib.pipeline.response import SseResponseProcessor
@@ -141,6 +142,7 @@ class StreamHandler:
         self.reversal_misses = 0
         self.sse_processor: SseResponseProcessor | McpSseResponseProcessor | None = None
         self.native_sse_processor: NativeSseProcessor | None = None
+        self.copilot_stream: CopilotCompletionStream | None = None
         self.guard_injected = False
         self.mcp_sources: list[str] = []
         self.request_processed = False
@@ -194,6 +196,7 @@ class StreamHandler:
         self.response_passthrough_chunks.clear()
         self.sse_processor = None
         self.native_sse_processor = None
+        self.copilot_stream = None
         self.guard_injected = False
         self.mcp_sources.clear()
         self.gzip_decompressor = None
@@ -273,6 +276,9 @@ class StreamHandler:
             return
         self._destination_metadata = metadata
         self.admission = metadata
+        if is_copilot(metadata):
+            self.debug_logging = False
+            self.debug_errors = False
         self.destination_policy = metadata.destination_policy
         self.correlation_id = metadata.request_context.request_id
 
