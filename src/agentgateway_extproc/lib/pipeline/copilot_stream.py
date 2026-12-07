@@ -87,7 +87,9 @@ class CopilotCompletionStream:
         rewriter = self._active.get(choice.index)
         if rewriter is None:
             raise InvalidReversalError
-        rendered, _, misses = rewriter.feed(choice.text, final=choice.finish_reason is not None)
+        rendered, _, misses = rewriter.feed(
+            choice.text, final=choice.finish_reason is not None, allow_literal_tail=True
+        )
         if misses:
             raise InvalidReversalError
         if rendered or "text" in choice.model_fields_set:

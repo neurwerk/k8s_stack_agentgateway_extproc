@@ -12,6 +12,7 @@ from neurwerk_request_segments import extract_request, parse_request
 from agentgateway_extproc.config.settings import EngineSettings, Settings
 from agentgateway_extproc.controllers.grpc_servicer import ExtProcServicer
 from agentgateway_extproc.lib.engine.client import EngineClient
+from agentgateway_extproc.lib.pipeline.copilot_stream import CopilotCompletionStream
 from agentgateway_extproc.lib.pipeline.guard import GUARD_INSTRUCTION
 from agentgateway_extproc.lib.pipeline.mcp_sources import source_marker
 from agentgateway_extproc.lib.pipeline.sse import SseDecoder
@@ -708,6 +709,7 @@ def copilot_route(kind):
     admission["request_context"].update(
         entry_mode="forward_proxy",
         provider_id="github-copilot",
+        upstream_authority="api.githubcopilot.com",
         binding_id=f"copilot-{kind}",
         protocol_profile=f"github-copilot-{kind}-v1",
         credential_context_version="1",
@@ -715,6 +717,8 @@ def copilot_route(kind):
         credential_kind="personal",
     )
     headers = {
+        ":authority": "api.githubcopilot.com:443",
+        ":scheme": "https",
         ":path": {
             "inline": "/v1/engines/provider-chat/completions",
             "chat": "/chat/completions",
@@ -781,7 +785,11 @@ async def test_copilot_inline_masks_all_strings_and_restores_split_completion(
     assert handler.request_diagnostic is None
     await handler.handle(response_headers("text/event-stream", policy=admission))
     emitted = []
-    for text, reason in [(REVERSIBLE_TOKEN[:12], None), (REVERSIBLE_TOKEN[12:], "stop")]:
+    for text, reason in [
+        (REVERSIBLE_TOKEN[:12], None),
+        (REVERSIBLE_TOKEN[12:] + " <", None),
+        ("", "stop"),
+    ]:
         frame = {"choices": [{"text": text, "index": 0, "finish_reason": reason}]}
         chunk = b"data: " + encoded(frame) + b"\n\n" + (b"data: [DONE]\n\n" if reason else b"")
         res = await handler.handle(
@@ -790,9 +798,45 @@ async def test_copilot_inline_masks_all_strings_and_restores_split_completion(
         assert res is not None
         emitted.append(res.response_body.response.body_mutation.streamed_response.body.decode())
     events = SseDecoder().feed("".join(emitted), final=True)
-    assert [json.loads(e.data)["choices"][0]["text"] for e in events[:-1]] == ["", "Jane Doe"]
+    assert [json.loads(e.data)["choices"][0]["text"] for e in events[:-1]] == ["", "Jane Doe ", "<"]
     assert events[-1].data == "[DONE]" and not handler.reversal_map
     assert "Jane Doe" not in caplog.text and headers["authorization"] not in caplog.text
+
+
+@pytest.mark.parametrize("tail", ["<REV_", "<ENCRYPTED_PERSON_12"])
+def test_copilot_incomplete_reserved_token_still_aborts(tail):
+    processor = CopilotCompletionStream({}, 1)
+    chunk = {"choices": [{"index": 0, "text": tail, "finish_reason": "stop"}]}
+    with pytest.raises(ValueError, match="incomplete placeholder"):
+        processor.feed("data: " + json.dumps(chunk) + "\n\n", final=True)
+
+
+@pytest.mark.parametrize("prediction_only", [False, True])
+async def test_copilot_nes_prediction_is_an_independent_edit_window(native_engine, prediction_only):
+    # vscode-copilot-chat 5863f5a: Xtab275 edit-window text, serialized via createCapiRequestBody.
+    client, calls = native_engine
+    admission, headers = copilot_route("chat")
+    payload = json.loads((FIXTURES / "copilot-nes-request.json").read_text())
+    admission["model_bindings"]["example-chat"]["upstream_model"] = payload["model"]
+    if prediction_only:
+        payload["messages"][1]["content"] = "Suggest the next edit."
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    result = await handler.handle(body_request(encoded(payload), policy=admission))
+    assert result is not None and result.HasField("request_body")
+    assert len(calls) == 1
+    assert [s["text"] for s in calls[0]["segments"]] == [
+        *(m["content"] for m in payload["messages"]),
+        payload["prediction"]["content"],
+    ]
+    assert calls[0]["scope"] == "request" and calls[0]["text_pii_enabled"]
+    expected = json.loads(json.dumps(payload).replace("Jane Doe", REVERSIBLE_TOKEN))
+    expected["messages"].insert(0, {"role": "system", "content": GUARD_INSTRUCTION})
+    assert json.loads(result.request_body.response.body_mutation.body) == expected
+    context = MessageToDict(result.dynamic_metadata)["neurwerk.request_context"]
+    assert context["resolved_model"] == payload["model"]
+    assert context["upstream_authority"] == "api.githubcopilot.com"
+    assert context["request_text_inspection"] == "scanned"
 
 
 @pytest.mark.parametrize("kind", ["chat", "responses"])
@@ -833,9 +877,17 @@ async def test_copilot_text_conversations_preserve_wire_model_and_response(kind,
             "chat",
             {
                 "messages": [{"role": "user", "content": "ok"}],
-                "prediction": {"type": "content", "content": "private edit window"},
+                "prediction": {"type": "content", "content": "safe", "sidecar": "private"},
             },
         ),
+        (
+            "chat",
+            {
+                "messages": [{"role": "user", "content": "ok"}],
+                "prediction": {"type": "content", "content": [{"text": "private"}]},
+            },
+        ),
+        ("responses", {"input": "ok", "prediction": {"type": "content", "content": "private"}}),
         (
             "chat",
             {"messages": [{"role": "user", "content": "ok", "copilot_references": ["private"]}]},
@@ -860,6 +912,76 @@ async def test_copilot_unknown_context_is_rejected_before_analysis(kind, update,
     with pytest.raises(GatewayPolicyError):
         await handler.handle(body_request(encoded({**payload, **update}), policy=admission))
     assert calls == []
+
+
+async def test_copilot_claimed_mask_without_changed_text_denies_dispatch(
+    engine_reply, engine_client
+):
+    admission, headers = copilot_route("chat")
+    engine_reply["applied_actions"] = ["mask"]
+    engine_reply["report"]["rows"][0]["action"] = "mask"
+    engine_reply["reversal"] = {}
+    messages = [{"role": "user", "content": "Jane Doe"}]
+    engine_reply["request"]["messages"] = messages
+
+    async def requests():
+        yield header_request(headers, policy=admission)
+        yield body_request(
+            encoded({"model": "provider-chat", "messages": messages}), policy=admission
+        )
+
+    outputs = [res async for res in ExtProcServicer(engine_client).Process(requests(), object())]
+    assert outputs[-1].immediate_response.status.code == 503
+    assert all(
+        not res.HasField("request_body") and not res.dynamic_metadata.fields for res in outputs
+    )
+
+
+@pytest.mark.parametrize(
+    "changes,duplicate",
+    [
+        ({"host": "api.business.githubcopilot.com"}, None),
+        ({":authority": "api.githubcopilot.com.:443"}, None),
+        ({":authority": "api.githubcopilot.com:444"}, None),
+        ({":scheme": "http"}, None),
+        ({}, ":authority"),
+        ({}, ":scheme"),
+        ({"host": "api.githubcopilot.com"}, "host"),
+        ({}, "editor-version"),
+    ],
+)
+async def test_copilot_denies_conflicting_or_repeated_origin_headers(
+    changes, duplicate, native_engine
+):
+    admission, headers = copilot_route("chat")
+    event = header_request(headers | changes, policy=admission)
+    if duplicate is not None:
+        event.request_headers.headers.headers.add(
+            key=duplicate, value=(headers | changes)[duplicate]
+        )
+    client, calls = native_engine
+    with pytest.raises(GatewayPolicyError):
+        await StreamHandler(client).handle(event)
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "profile,host",
+    [
+        ("chat", "api.githubcopilot.com"),
+        ("responses", "api.business.githubcopilot.com"),
+        ("inline", "copilot-proxy.githubusercontent.com"),
+    ],
+)
+async def test_copilot_accepts_only_the_bound_inference_host(profile, host, engine_client):
+    admission, headers = copilot_route(profile)
+    admission["request_context"]["upstream_authority"] = host
+    headers.update({":authority": host.upper() + ":443", "host": host})
+    res = await StreamHandler(engine_client).handle(header_request(headers, policy=admission))
+    assert res is not None and res.HasField("request_headers")
+    admission["request_context"].pop("upstream_authority")
+    with pytest.raises(GatewayPolicyError):
+        await StreamHandler(engine_client).handle(header_request(headers, policy=admission))
 
 
 @pytest.mark.parametrize(
@@ -893,6 +1015,7 @@ async def test_copilot_requires_inspection_and_exact_native_authorization(change
         case "query":
             headers[":path"] += "?context=private"
         case "generic-profile":
+            del ctx["upstream_authority"]
             ctx["protocol_profile"] = "openai-chat-completions-v1"
             headers[":path"] = "/v1/chat/completions"
         case "no-bearer":

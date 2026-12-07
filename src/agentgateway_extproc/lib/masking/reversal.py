@@ -50,7 +50,9 @@ class PlaceholderStreamRewriter:
         """Return whether this human-readable channel degrades invalid tokens safely."""
         return self._mark_invalid
 
-    def feed(self, text: str, *, final: bool = False) -> tuple[str, dict[str, int], int]:
+    def feed(
+        self, text: str, *, final: bool = False, allow_literal_tail: bool = False
+    ) -> tuple[str, dict[str, int], int]:
         """Return safe output while retaining only a possible token suffix."""
         combined = self._pending + text
         try:
@@ -66,6 +68,11 @@ class PlaceholderStreamRewriter:
             pending_misses = 1
         else:
             pending_misses = 0
+        if final and allow_literal_tail and not self._pending.startswith(_PREFIXES):
+            # For source code, a trailing '<' (or '<R', etc.) is ordinary text
+            # unless the complete reserved introducer has actually arrived.
+            safe += self._pending
+            self._pending = ""
         reversed_text, hits, misses = reverse_placeholders(
             safe,
             self._reversal_map,

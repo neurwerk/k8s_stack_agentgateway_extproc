@@ -68,6 +68,14 @@ class AdmissionContext(AdmissionModel):
     entry_mode: Literal["api", "forward_proxy"]
     destination_kind: Literal["model", "mcp", "application"]
     provider_id: Identifier | None
+    upstream_authority: (
+        Literal[
+            "api.githubcopilot.com",
+            "api.business.githubcopilot.com",
+            "copilot-proxy.githubusercontent.com",
+        ]
+        | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
     binding_id: Identifier
     api_path_prefix: (
         Annotated[str, Field(max_length=256, pattern=r"^(/[a-z0-9][a-z0-9-]*)+$")] | None
@@ -101,6 +109,10 @@ class AdmissionContext(AdmissionModel):
     @model_validator(mode="after")
     def validate_credential_binding(self) -> AdmissionContext:
         """Require a complete Neurwerk key identity and an identifiable billed provider."""
+        if "upstream_authority" in self.model_fields_set and not self.protocol_profile.startswith(
+            "github-copilot-"
+        ):
+            raise ValueError("fixed upstream authority requires a Copilot profile")  # noqa: TRY003
         present = (
             self.credential_context_version is not None,
             self.credential_id is not None,

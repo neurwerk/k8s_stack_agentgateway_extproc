@@ -25,7 +25,11 @@ from agentgateway_extproc.lib.pipeline.reply_validation import (
 )
 from agentgateway_extproc.lib.request_segments import extract_request
 from agentgateway_extproc.lib.session import make_session_key
-from agentgateway_extproc.models.engine import EngineChatRequest, EngineResponsesRequest
+from agentgateway_extproc.models.engine import (
+    EngineChatRequest,
+    EngineMessage,
+    EngineResponsesRequest,
+)
 from agentgateway_extproc.models.exceptions import GatewayPolicyError, InvalidEngineReplyError
 from agentgateway_extproc.models.types import RequestStats
 
@@ -145,12 +149,34 @@ def _parse(
     try:
         if kind == "completion":
             return _inline_projection(payload, copilot_engine_id(path))
+        if kind == "chat" and isinstance(payload, dict) and "prediction" in payload:
+            return _predicted_conversation(payload)
         if kind == "chat" or kind == "responses":
             return _conversation(payload, kind)
     except (ValueError, TypeError):
         # Validation locations may contain caller-controlled keys.
         raise GatewayPolicyError("invalid_request") from None
     raise GatewayPolicyError("unsupported_feature")
+
+
+def _predicted_conversation(payload: dict[str, object]) -> EngineChatRequest:
+    conversation = payload.copy()
+    prediction = conversation.pop("prediction")
+    if (
+        not isinstance(prediction, dict)
+        or prediction.keys() != {"type", "content"}
+        or prediction["type"] != "content"
+        or not isinstance(prediction["content"], str)
+        or not prediction["content"]
+    ):
+        raise GatewayPolicyError("unsupported_feature")
+    request = _conversation(conversation, "chat")
+    if not isinstance(request, EngineChatRequest):
+        raise GatewayPolicyError("invalid_request")
+    # Give the edit window its own inspected leaf. The local message is converted
+    # back to prediction.content only after the Engine reply has been validated.
+    request.messages.append(EngineMessage(role="user", content=prediction["content"]))
+    return request
 
 
 async def process_copilot_request(
@@ -211,6 +237,10 @@ async def process_copilot_request(
         or not reply.analysis.scan_performed
         or reply.analysis.cached_decision_applied
         or reply.analysis.text_leaf_count != len(segments)
+        or (
+            any(row.transformed_count for row in reply.report.rows)
+            and extract_request(reply.request).segments == segments
+        )
     ):
         raise InvalidEngineReplyError
     handler.response_notice_allowed = False
@@ -224,6 +254,8 @@ async def process_copilot_request(
         handler.copilot_stream = CopilotCompletionStream(handler.reversal_map, data["n"])
     else:
         data = inject_guard_instruction(reply.request).model_dump(exclude_unset=True)
+        if kind == "chat" and isinstance(payload, dict) and "prediction" in payload:
+            data["prediction"] = {"type": "content", "content": data["messages"].pop()["content"]}
         handler.guard_injected = True
     body = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     if len(body) > handler.max_transformed_request_bytes:

@@ -70,6 +70,11 @@ def model_profile(admission: AdmissionEnvelope) -> ModelProfile:
             context.entry_mode != "forward_proxy"
             or context.provider_credential_source != "override"
             or context.credential_kind is None
+            or context.upstream_authority is None
+            or (
+                context.upstream_authority == "copilot-proxy.githubusercontent.com"
+                and context.protocol_profile != "github-copilot-inline-v1"
+            )
         )
     ):
         raise GatewayPolicyError("permission_denied")
@@ -230,6 +235,10 @@ def request_headers(  # noqa: C901
         name for name in names if name in REQUEST_HEADERS and name not in preserved
     ]
     if is_copilot(admission):
+        authority = admission.request_context.upstream_authority
+        if authority is None or len(names) != len(set(names)):
+            raise GatewayPolicyError("invalid_request")
+        _validate_copilot_origin(items, authority)
         removed.extend(_copilot_removed_headers(items))
         headers = {key: value for key, value in headers.items() if key not in removed}
         removed = sorted(set(removed))
@@ -251,6 +260,20 @@ _COPILOT_CLIENT_HEADERS = {
     "x-policy-id": r"nil",
     "x-request-id": r"[A-Fa-f0-9-]{32,36}",
 }
+
+
+def _validate_copilot_origin(items: Iterable[shared_envoy_pb2.HeaderValue], authority: str) -> None:
+    """Compare every representation of the inner origin to the fixed, trusted binding."""
+    origin = {
+        item.key.lower(): header_value(item)
+        for item in items
+        if item.key.lower() in {"host", ":authority", ":scheme"}
+    }
+    if origin.pop(":scheme", None) != "https" or not origin:
+        raise GatewayPolicyError("invalid_request")
+    allowed = {authority, f"{authority}:443"}
+    if any(not value.isascii() or value.lower() not in allowed for value in origin.values()):
+        raise GatewayPolicyError("invalid_request")
 
 
 def _copilot_removed_headers(items: Iterable[shared_envoy_pb2.HeaderValue]) -> list[str]:
