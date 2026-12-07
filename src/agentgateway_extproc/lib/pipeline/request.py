@@ -20,6 +20,10 @@ from agentgateway_extproc.lib.engine.client import EngineClient
 from agentgateway_extproc.lib.image_policy import image_output
 from agentgateway_extproc.lib.json_limits import JsonBudgetError, strict_json_loads
 from agentgateway_extproc.lib.masking.reversal import placeholder_entity_prefixes
+from agentgateway_extproc.lib.pipeline.copilot_suggestions import (
+    SUGGESTION_HOSTS,
+    validate_nes_body,
+)
 from agentgateway_extproc.lib.pipeline.diagnostics import (
     diagnostic_json,
     policy_block_message,
@@ -121,6 +125,12 @@ async def process_request(
     if handler.admission is not None and is_copilot(handler.admission):
         from agentgateway_extproc.lib.pipeline.copilot import process_copilot_request
 
+        context = handler.admission.request_context
+        if (
+            context.upstream_authority in SUGGESTION_HOSTS
+            and context.protocol_profile == "github-copilot-chat-v1"
+        ):
+            validate_nes_body(payload)
         return await process_copilot_request(handler, payload)
     if handler.debug_logging:
         handler.request_diagnostic = diagnostic_json(

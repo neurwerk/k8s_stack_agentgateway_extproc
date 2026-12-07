@@ -1,8 +1,8 @@
 {
   "model": "copilot-nes-oct",
   "messages": [
-    {"role": "system", "content": "Suggest the next edit to the current file."},
-    {"role": "user", "content": "<current_file>\nowner = 'Jane Doe'\nprint(owner)\n</current_file>"}
+    {"role": "system", "content": "Predict the next code edit based on user context, following Microsoft content policies and avoiding copyright violations. If a request may breach guidelines, reply: \"Sorry, I can't assist with that.\""},
+    {"role": "user", "content": "```\n<|recently_viewed_code_snippets|>\n\n<|/recently_viewed_code_snippets|>\n\n<|current_file_content|>\ncurrent_file_path: main.py\nowner = 'Jane Doe'\nprint(owner)\n<|/current_file_content|>\n\n<|edit_diff_history|>\n\n<|/edit_diff_history|>\n\n<|area_around_code_to_edit|>\n<|code_to_edit|>\nowner = 'Jane Doe'\nprint(owner)<|cursor|>\n<|/code_to_edit|>\n<|/area_around_code_to_edit|>\n```"}
   ],
   "temperature": 0,
   "top_p": 1,

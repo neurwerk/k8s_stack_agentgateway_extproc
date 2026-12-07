@@ -72,7 +72,10 @@ class AdmissionContext(AdmissionModel):
         Literal[
             "api.githubcopilot.com",
             "api.business.githubcopilot.com",
+            "api.individual.githubcopilot.com",
             "copilot-proxy.githubusercontent.com",
+            "proxy.business.githubcopilot.com",
+            "proxy.individual.githubcopilot.com",
         ]
         | None
     ) = Field(default=None, exclude_if=lambda value: value is None)
