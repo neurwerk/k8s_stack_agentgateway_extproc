@@ -65,6 +65,7 @@ from agentgateway_extproc.models.types import (
 
 if TYPE_CHECKING:
     from agentgateway_extproc.lib.pipeline.copilot_stream import CopilotCompletionStream
+    from agentgateway_extproc.lib.pipeline.copilot_tool_stream import CopilotDiagnosticStream
     from agentgateway_extproc.lib.pipeline.mcp import McpSseResponseProcessor
     from agentgateway_extproc.lib.pipeline.native_response import NativeSseProcessor
     from agentgateway_extproc.lib.pipeline.response import SseResponseProcessor
@@ -142,7 +143,7 @@ class StreamHandler:
         self.reversal_misses = 0
         self.sse_processor: SseResponseProcessor | McpSseResponseProcessor | None = None
         self.native_sse_processor: NativeSseProcessor | None = None
-        self.copilot_stream: CopilotCompletionStream | None = None
+        self.copilot_stream: CopilotCompletionStream | CopilotDiagnosticStream | None = None
         self.guard_injected = False
         self.mcp_sources: list[str] = []
         self.request_processed = False

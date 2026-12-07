@@ -1,0 +1,41 @@
+{
+  "model": "gpt-4.1",
+  "stream": true,
+  "temperature": 0.1,
+  "top_p": 1,
+  "max_tokens": 4096,
+  "n": 1,
+  "tools": [{
+    "type": "function",
+    "function": {
+      "name": "get_errors",
+      "description": "Get any compile or lint errors in a specific file or across all files. If the user mentions errors or problems in a file, they may be referring to these. Use the tool to see the same errors that the user is seeing. If the user asks you to analyze all errors, or does not specify a file, use this tool to gather errors for all files. Also use this tool after editing a file to validate the change.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "filePaths": {
+            "description": "The absolute paths to the files or folders to check for errors. Omit 'filePaths' when retrieving all errors.",
+            "type": "array",
+            "items": {"type": "string"}
+          }
+        }
+      }
+    }
+  }],
+  "messages": [
+    {"role": "system", "content": "Check the edited file for diagnostics.", "copilot_cache_control": {"type": "ephemeral"}},
+    {"role": "user", "content": "Does the module edited by Jane Doe have any errors?", "copilot_cache_control": {"type": "ephemeral"}},
+    {
+      "role": "assistant", "content": "",
+      "tool_calls": [{
+        "type": "function", "id": "call_q3F8v2Kd7s1Lg4Hn9Jc5Wt6B",
+        "function": {"name": "get_errors", "arguments": "{\"filePaths\":[\"/workspace/module.py\"]}"}
+      }]
+    },
+    {
+      "role": "tool", "tool_call_id": "call_q3F8v2Kd7s1Lg4Hn9Jc5Wt6B",
+      "content": "<errors path=\"/workspace/module.py\">\nNo errors found\n</errors>",
+      "copilot_cache_control": {"type": "ephemeral"}
+    }
+  ]
+}
