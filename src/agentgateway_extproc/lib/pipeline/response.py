@@ -1232,7 +1232,11 @@ def process_response_chunk(
     handler: StreamHandler, chunk: str, end_of_stream: bool
 ) -> ext_proc_pb2.ProcessingResponse:
     """Transform a decoded body chunk according to the negotiated response format."""
-    if handler.response_api_kind in {"anthropic", "google"}:
+    if handler.response_api_kind == "completion":
+        if handler.copilot_stream is None or handler.response_format != "sse":
+            raise InvalidReversalError("invalid completion stream")
+        transformed = handler.copilot_stream.feed(chunk, final=end_of_stream)
+    elif handler.response_api_kind in {"anthropic", "google"}:
         from agentgateway_extproc.lib.pipeline.native_response import (
             NativeSseProcessor,
             process_native_json,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -14,12 +15,14 @@ from agentgateway_extproc.models.types import PROVIDER_CREDENTIAL_HEADERS, REQUE
 
 logger = logging.getLogger(__name__)
 
+type ModelRequestKind = Literal["chat", "responses", "anthropic", "google", "completion"]
+
 
 @dataclass(frozen=True)
 class ModelProfile:
     """Keep parsing and credential admission in one reviewed operation recipe."""
 
-    request_kind: Literal["chat", "responses", "anthropic", "google"]
+    request_kind: ModelRequestKind
     path: str
     credential_headers: frozenset[str] = frozenset({"authorization"})
     forward_proxy_path: str | None = None
@@ -33,6 +36,9 @@ _PROFILES = {
     ),
     "anthropic-messages-v1": ModelProfile("anthropic", "/v1/messages", frozenset({"x-api-key"})),
     "google-generate-content-v1": ModelProfile("google", "", frozenset({"x-goog-api-key"})),
+    "github-copilot-chat-v1": ModelProfile("chat", "/chat/completions"),
+    "github-copilot-responses-v1": ModelProfile("responses", "/responses"),
+    "github-copilot-inline-v1": ModelProfile("completion", ""),
 }
 _RETAINED_HEADERS = frozenset(
     {
@@ -57,6 +63,21 @@ _RETAINED_HEADERS = frozenset(
 def model_profile(admission: AdmissionEnvelope) -> ModelProfile:
     """Reject known but unimplemented profiles and operations explicitly."""
     context = admission.request_context
+    copilot = is_copilot(admission)
+    if copilot != (context.provider_id == "github-copilot") or (
+        copilot
+        and (
+            context.entry_mode != "forward_proxy"
+            or context.provider_credential_source != "override"
+            or context.credential_kind is None
+            or context.upstream_authority is None
+            or (
+                context.upstream_authority == "copilot-proxy.githubusercontent.com"
+                and context.protocol_profile != "github-copilot-inline-v1"
+            )
+        )
+    ):
+        raise GatewayPolicyError("permission_denied")
     profile = _PROFILES.get(context.protocol_profile)
     operations = (
         {"generateContent", "streamGenerateContent"}
@@ -70,6 +91,19 @@ def model_profile(admission: AdmissionEnvelope) -> ModelProfile:
     ):
         raise GatewayPolicyError("unsupported_feature")
     return profile
+
+
+def is_copilot(admission: AdmissionEnvelope) -> bool:
+    """Select only the closed Copilot profile IDs in gateway admission."""
+    return admission.request_context.protocol_profile.startswith("github-copilot-")
+
+
+def copilot_engine_id(path: str) -> str:
+    """Extract one literal native ID without permitting query, escapes or path suffixes."""
+    matched = re.fullmatch(r"/v1/engines/([A-Za-z0-9][A-Za-z0-9._-]{0,127})/completions", path)
+    if matched is None:
+        raise GatewayPolicyError("invalid_request")
+    return cast(str, matched.group(1))
 
 
 def google_model_path(path: str, operation: str) -> str:
@@ -143,7 +177,7 @@ def request_headers(  # noqa: C901
     )
     if (
         headers.get(":method") != "POST"
-        or (profile.request_kind != "google" and path != expected_path)
+        or (profile.request_kind not in {"google", "completion"} and path != expected_path)
         or re.fullmatch(
             r'application/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?',
             headers.get("content-type", "").strip(),
@@ -159,6 +193,10 @@ def request_headers(  # noqa: C901
         raise GatewayPolicyError("invalid_request")
     if profile.request_kind == "google":
         google_model_path(path, admission.request_context.operation_id)
+    if profile.request_kind == "completion":
+        model = copilot_engine_id(path)
+        if admission.resolve_model(model).resolved_model != model:
+            raise GatewayPolicyError("unknown_model")
     if profile.request_kind == "anthropic" and (
         headers.get("anthropic-version") != "2023-06-01" or "anthropic-beta" in names
     ):
@@ -175,11 +213,15 @@ def request_headers(  # noqa: C901
             raise GatewayPolicyError("provider_credential_required")
         if supplied != profile.credential_headers:
             raise GatewayPolicyError("invalid_provider_credential")
+        bearer_chars = r"[A-Za-z0-9._~+/=-]{1,16384}"
+        if is_copilot(admission):
+            # Copilot v2 uses semicolon-separated fields followed by a colon and MAC.
+            bearer_chars = r"[A-Za-z0-9._~+/=:;-]{1,16384}"
         for item in items:
             if (
                 item.key.lower() in supplied
                 and re.fullmatch(
-                    r"(?i:Bearer) [A-Za-z0-9._~+/=-]{1,16384}"
+                    rf"(?i:Bearer) {bearer_chars}"
                     if item.key.lower() == "authorization"
                     else r"[A-Za-z0-9._~+/=-]{1,16384}",
                     header_value(item),
@@ -189,4 +231,70 @@ def request_headers(  # noqa: C901
                 logger.warning("Ignoring header %s", item.key.lower())
                 raise GatewayPolicyError("invalid_provider_credential")
         preserved = profile.credential_headers
-    return headers, [name for name in names if name in REQUEST_HEADERS and name not in preserved]
+    removed: list[str] = [
+        name for name in names if name in REQUEST_HEADERS and name not in preserved
+    ]
+    if is_copilot(admission):
+        authority = admission.request_context.upstream_authority
+        if authority is None or len(names) != len(set(names)):
+            raise GatewayPolicyError("invalid_request")
+        _validate_copilot_origin(items, authority)
+        removed.extend(_copilot_removed_headers(items))
+        headers = {key: value for key, value in headers.items() if key not in removed}
+        removed = sorted(set(removed))
+    return headers, removed
+
+
+_IDE_VERSION = r"[0-9]{1,10}(?:\.[0-9]{1,10}){1,3}(?:-(?:insider|pre|rc)(?:\.[0-9]{1,10})?)?"
+_COPILOT_CLIENT_HEADERS = {
+    "accept": r"(?:application/json|text/event-stream|\*/\*)",
+    "editor-version": rf"vscode(?:-insiders)?/{_IDE_VERSION}",
+    "editor-plugin-version": rf"copilot(?:-chat)?/{_IDE_VERSION}",
+    "copilot-language-server-version": _IDE_VERSION,
+    "copilot-integration-id": r"vscode-chat",
+    "openai-organization": r"github-copilot",
+    "openai-intent": r"copilot-(?:ghost|panel)|conversation-(?:panel|inline|agent)",
+    "x-interaction-type": r"conversation-(?:panel|inline|agent|background|subagent)",
+    "x-github-api-version": r"[0-9]{4}-[0-9]{2}-[0-9]{2}",
+    "x-initiator": r"user|agent",
+    "x-policy-id": r"nil",
+    "x-request-id": r"[A-Fa-f0-9-]{32,36}",
+}
+
+
+def _validate_copilot_origin(items: Iterable[shared_envoy_pb2.HeaderValue], authority: str) -> None:
+    """Compare every representation of the inner origin to the fixed, trusted binding."""
+    origin = {
+        item.key.lower(): header_value(item)
+        for item in items
+        if item.key.lower() in {"host", ":authority", ":scheme"}
+    }
+    if origin.pop(":scheme", None) != "https" or not origin:
+        raise GatewayPolicyError("invalid_request")
+    allowed = {authority, f"{authority}:443"}
+    if any(not value.isascii() or value.lower() not in allowed for value in origin.values()):
+        raise GatewayPolicyError("invalid_request")
+
+
+def _copilot_removed_headers(items: Iterable[shared_envoy_pb2.HeaderValue]) -> list[str]:
+    """Discard unreviewed IDE context headers before native provider dispatch."""
+    transport = {
+        ":authority",
+        ":method",
+        ":path",
+        ":scheme",
+        "host",
+        "authorization",
+        "content-type",
+        "content-encoding",
+        "content-length",
+    }
+    return [
+        item.key.lower()
+        for item in items
+        if item.key.lower() not in transport
+        and (
+            (pattern := _COPILOT_CLIENT_HEADERS.get(item.key.lower())) is None
+            or not re.fullmatch(pattern, header_value(item))
+        )
+    ]

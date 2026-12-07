@@ -32,7 +32,7 @@ from agentgateway_extproc.lib.pipeline.mcp import (
     parse_mcp_message,
 )
 from agentgateway_extproc.lib.pipeline.mcp_sources import collect_sources, source_union
-from agentgateway_extproc.lib.pipeline.profiles import model_profile
+from agentgateway_extproc.lib.pipeline.profiles import is_copilot, model_profile
 from agentgateway_extproc.lib.pipeline.reasoning import verify_reasoning
 from agentgateway_extproc.lib.pipeline.reply_validation import (
     validate_request_mutation,
@@ -118,6 +118,10 @@ async def process_request(
                 {"error": validation_rejection_message("invalid request JSON", exc, handler)}
             ),
         )
+    if handler.admission is not None and is_copilot(handler.admission):
+        from agentgateway_extproc.lib.pipeline.copilot import process_copilot_request
+
+        return await process_copilot_request(handler, payload)
     if handler.debug_logging:
         handler.request_diagnostic = diagnostic_json(
             {"headers": handler.request_headers, "body": payload}
@@ -193,6 +197,8 @@ async def process_request(
             )
             if handler.admission is not None:
                 kind = model_profile(handler.admission).request_kind
+                if kind not in {"chat", "responses"}:
+                    raise GatewayPolicyError("unsupported_feature")
                 if kind == "responses" and isinstance(payload, dict) and payload.get("background"):
                     raise GatewayPolicyError("unsupported_feature")
             request = parse_request(

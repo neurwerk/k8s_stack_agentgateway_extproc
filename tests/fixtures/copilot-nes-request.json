@@ -1,0 +1,12 @@
+{
+  "model": "copilot-nes-oct",
+  "messages": [
+    {"role": "system", "content": "Suggest the next edit to the current file."},
+    {"role": "user", "content": "<current_file>\nowner = 'Jane Doe'\nprint(owner)\n</current_file>"}
+  ],
+  "temperature": 0,
+  "top_p": 1,
+  "n": 1,
+  "stream": true,
+  "prediction": {"type": "content", "content": "owner = 'Jane Doe'\nprint(owner)"}
+}

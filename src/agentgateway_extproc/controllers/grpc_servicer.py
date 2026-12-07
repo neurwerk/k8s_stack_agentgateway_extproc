@@ -38,6 +38,7 @@ from agentgateway_extproc.lib.pipeline.diagnostics import (
     validation_details,
 )
 from agentgateway_extproc.lib.pipeline.mcp import McpProtocolError, McpUnsupportedFeatureError
+from agentgateway_extproc.lib.pipeline.profiles import is_copilot
 from agentgateway_extproc.lib.pipeline.request import immediate_response
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
 from agentgateway_extproc.lib.rejections import annotate_rejection, log_limit_rejection
@@ -580,6 +581,8 @@ def _failure_response(
             separators=(",", ":"),
         )
         return immediate_response(exc.status_code, body)
+    if handler.admission is not None and is_copilot(handler.admission):
+        return immediate_response(503, '{"error":"Copilot inspection failed"}')
     return immediate_response(
         503,
         json.dumps(

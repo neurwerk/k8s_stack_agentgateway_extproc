@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from neurwerk_request_segments import UnsupportedFeatureError
 from pydantic import ValidationError
 
+from agentgateway_extproc.lib.pipeline.profiles import is_copilot
 from agentgateway_extproc.models.exceptions import EnginePolicyError, GatewayPolicyError
 
 if TYPE_CHECKING:
@@ -140,6 +141,8 @@ def exception_diagnostic(
     exc: Exception, handler: StreamHandler, *, stack: bool = False, input_data: object = None
 ) -> str:
     """Describe the exception chain without Pydantic's raw input rendering."""
+    if handler.admission is not None and is_copilot(handler.admission):
+        return type(exc).__name__
     chain: list[dict[str, object]] = []
     seen: set[int] = set()
     current: BaseException | None = exc
