@@ -80,9 +80,11 @@ def _restore_reversal_leaves(
     """Scan candidate tokens once and validate plaintext against its source leaf."""
     seen: set[str] = set()
     restored_by_entity: dict[str, int] = {}
-    consumed: dict[tuple[tuple[PathPart, ...], str], int] = {}
 
     for path, transformed_text in transformed_leaves.items():
+        consumed: dict[str, int] = {}
+        literal_parts: list[str] = []
+        offset = 0
         for match in REVERSIBLE_CANDIDATE_RE.finditer(transformed_text):
             placeholder = match.group(0)
             plaintext = reversal.get(placeholder)
@@ -93,13 +95,18 @@ def _restore_reversal_leaves(
             seen.add(placeholder)
             entity_type = entities_by_placeholder[placeholder]
             restored_by_entity[entity_type] = restored_by_entity.get(entity_type, 0) + 1
-            key = (path, plaintext)
-            consumed[key] = consumed.get(key, 0) + 1
-    for (path, plaintext), count in consumed.items():
-        if original_leaves.get(path, "").count(plaintext) < count:
-            raise InvalidEngineReplyError(  # noqa: TRY003
-                "reversal plaintext does not match its original text leaf"
-            )
+            consumed[plaintext] = consumed.get(plaintext, 0) + 1
+            literal_parts.append(transformed_text[offset : match.start()])
+            offset = match.end()
+        if consumed:
+            literal_parts.append(transformed_text[offset:])
+            original_text = original_leaves.get(path, "")
+            for plaintext, replaced in consumed.items():
+                surviving = sum(part.count(plaintext) for part in literal_parts)
+                if replaced + surviving > original_text.count(plaintext):
+                    raise InvalidEngineReplyError(  # noqa: TRY003
+                        "reversal plaintext does not match its original text leaf"
+                    )
     return seen, restored_by_entity
 
 

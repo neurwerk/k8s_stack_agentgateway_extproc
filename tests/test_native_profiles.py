@@ -938,6 +938,43 @@ async def test_copilot_claimed_mask_without_changed_text_denies_dispatch(
 
 
 @pytest.mark.parametrize(
+    "private_text,original,transformed,allowed",
+    [
+        ("Jane Doe", "Jane Doe", f"Jane Doe {REVERSIBLE_TOKEN}", False),
+        ("Jane Doe", "Jane Doe / Jane Doe", f"Jane Doe / {REVERSIBLE_TOKEN}", True),
+        ("PERSON", "PERSON", REVERSIBLE_TOKEN, True),
+    ],
+)
+async def test_copilot_prediction_replacement_accounts_for_surviving_text(
+    private_text, original, transformed, allowed, engine_reply, engine_client
+):
+    admission, headers = copilot_route("chat")
+    messages = [{"role": "user", "content": "Suggest an edit."}]
+    payload = {
+        "model": "provider-chat",
+        "messages": messages,
+        "prediction": {"type": "content", "content": original},
+    }
+    engine_reply["request"]["messages"] = [*messages, {"role": "user", "content": transformed}]
+    engine_reply["analysis"]["text_leaf_count"] = 2
+    engine_reply["reversal"][REVERSIBLE_TOKEN] = private_text
+
+    async def requests():
+        yield header_request(headers, policy=admission)
+        yield body_request(encoded(payload), policy=admission)
+
+    outputs = [res async for res in ExtProcServicer(engine_client).Process(requests(), object())]
+    if allowed:
+        body = json.loads(outputs[-1].request_body.response.body_mutation.body)
+        assert body["prediction"]["content"] == transformed
+    else:
+        assert outputs[-1].immediate_response.status.code == 503
+        assert all(
+            not res.HasField("request_body") and not res.dynamic_metadata.fields for res in outputs
+        )
+
+
+@pytest.mark.parametrize(
     "changes,duplicate",
     [
         ({"host": "api.business.githubcopilot.com"}, None),
