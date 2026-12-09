@@ -1,5 +1,8 @@
 """Operation limits for the fixed Copilot suggestion origins, separate from API origins."""
 
+import re
+
+from agentgateway_extproc.models.admission import AdmissionContext
 from agentgateway_extproc.models.exceptions import GatewayPolicyError
 
 SUGGESTION_HOSTS = frozenset(
@@ -16,6 +19,35 @@ _XTAB_SYSTEM = (
     "and avoiding copyright violations. If a request may breach guidelines, reply: "
     '"Sorry, I can\'t assist with that."'
 )
+_WINDOW_MARKERS = re.compile(r"^<\|(/?(?:area_around_code_to_edit|code_to_edit))\|>$", re.MULTILINE)
+
+
+def is_nes_route(context: AdmissionContext) -> bool:
+    """Identify the suggestion-only Chat route from gateway admission."""
+    return (
+        context.upstream_authority in SUGGESTION_HOSTS
+        and context.protocol_profile == "github-copilot-chat-v1"
+    )
+
+
+def _has_edit_window(user: str) -> bool:
+    # promptCrafting.ts:462-470 emits whole marker lines. Scan each area separately;
+    # copies in the file or in other context must not invalidate a later real window.
+    order = (
+        "area_around_code_to_edit",
+        "code_to_edit",
+        "/code_to_edit",
+        "/area_around_code_to_edit",
+    )
+    next_marker = 0
+    for marker in _WINDOW_MARKERS.finditer(user):
+        if marker[1] == order[next_marker]:
+            next_marker += 1
+            if next_marker == len(order):
+                return True
+        elif marker[1] == "/area_around_code_to_edit":
+            next_marker = 0
+    return False
 
 
 def validate_nes_body(payload: object) -> None:
@@ -44,8 +76,7 @@ def validate_nes_body(payload: object) -> None:
             not system_extra
             and not user_extra
             and system == _XTAB_SYSTEM
-            and "\n<|code_to_edit|>\n" in user
-            and "\n<|/code_to_edit|>\n" in user
+            and _has_edit_window(user)
         ):
             return
     raise GatewayPolicyError("unsupported_feature")

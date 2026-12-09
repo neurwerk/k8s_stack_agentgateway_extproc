@@ -15,6 +15,7 @@ from agentgateway_extproc.lib.json_limits import strict_json_loads
 from agentgateway_extproc.lib.masking.reversal import PlaceholderStreamRewriter
 from agentgateway_extproc.lib.notice.inject import render_notice
 from agentgateway_extproc.lib.notice.report import face_status_visible, render_report, row_visible
+from agentgateway_extproc.lib.pipeline.copilot_suggestions import is_nes_route
 from agentgateway_extproc.lib.pipeline.guard import GuardStreamStripper, strip_guard_instruction
 from agentgateway_extproc.lib.pipeline.mcp import (
     McpSseResponseProcessor,
@@ -572,6 +573,9 @@ class SseResponseProcessor:
     def __init__(self, handler: StreamHandler) -> None:
         """Initialize event framing and stream-local output channels."""
         self._handler = handler
+        self._nes_text = handler.admission is not None and is_nes_route(
+            handler.admission.request_context
+        )
         self._decoder = SseDecoder()
         self._rewriters: dict[str, PlaceholderStreamRewriter] = {}
         self._guard_strippers: dict[str, GuardStreamStripper] = {}
@@ -609,7 +613,7 @@ class SseResponseProcessor:
                     raise InvalidReversalError("SSE stream contains data after its terminal event")
                 self._held.append(event)
                 continue
-            self._transform_event(event)
+            output.extend(self._transform_event(event))
             terminal = self._is_terminal(event)
             if terminal:
                 self._terminal_seen = True
@@ -654,13 +658,13 @@ class SseResponseProcessor:
             ):
                 raise InvalidReversalError("SSE metadata contains an unauthorized placeholder")
 
-    def _transform_event(self, event: SseEvent) -> None:
+    def _transform_event(self, event: SseEvent) -> list[str]:
         if not event.data:
-            return
+            return []
         if event.data == "[DONE]":
             if self._profile is not None:
                 self._profile.done(event)
-            return
+            return []
         if self._handler.debug_logging:
             self._handler.failed_response = {"event": event.event, "data": event.data}
         try:
@@ -689,8 +693,37 @@ class SseResponseProcessor:
             validated = _reverse_json_values(self._handler, payload)
             payload.clear()
             payload.update(validated)
+        before_finish = (
+            self._finish_nes_text(payload)
+            if self._nes_text and not self._tool_execution_requested
+            else []
+        )
         event.replace_data(_json_dumps(payload))
         self._handler.failed_response = None
+        return before_finish
+
+    def _finish_nes_text(self, payload: dict[str, Any]) -> list[str]:
+        """Release retained edit text while its choice is still open on the client."""
+        tails = []
+        for choice in payload["choices"]:
+            if choice["finish_reason"] is None:
+                continue
+            key = f"chat:{choice['index']}:content"
+            stripper = self._guard_strippers.pop(key, None)
+            tail = stripper.feed("", final=True, allow_literal_lt=True) if stripper else ""
+            rewriter = self._rewriters.pop(key, None)
+            if rewriter:
+                tail, hits, misses = rewriter.feed(tail, final=True, allow_literal_tail=True)
+                _record(self._handler, hits, misses)
+            if tail:
+                # The finish frame may itself carry the last piece of text. Move
+                # that piece with the suffix, leaving the finish and metadata intact.
+                delta = choice["delta"]
+                if delta.get("content"):
+                    tail = delta["content"] + tail
+                    delta["content"] = ""
+                tails.append((key, tail))
+        return self._render_detached_tails(tails)
 
     def _transform_chat(self, payload: dict[str, Any]) -> None:
         for key in ("id", "model", "created", "object", "system_fingerprint"):
@@ -722,7 +755,7 @@ class SseResponseProcessor:
                     and self._handler.response_notice_allowed
                     and _notice_configured(self._handler)
                 ),
-                allow_invalid=not self._handler.response_structured_json,
+                allow_invalid=not self._handler.response_structured_json and not self._nes_text,
             )
             self._transform_chat_tools(delta, index)
             if self._profile is not None:

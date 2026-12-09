@@ -849,10 +849,10 @@ async def test_copilot_get_errors_rejects_unreviewed_body(
     assert not calls
 
 
-def diagnostic_chunk(delta, finish=None, *, include_metadata=False):
+def diagnostic_chunk(delta, finish=None, *, include_metadata=False, model="gpt-4.1"):
     chunk = {
         "id": "chatcmpl-synthetic",
-        "model": "gpt-4.1",
+        "model": model,
         "created": 1234,
         "object": "chat.completion.chunk",
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
@@ -1413,6 +1413,80 @@ async def test_copilot_suggestion_host_scans_native_nes(host, variant, native_en
     context = MessageToDict(result.dynamic_metadata)["neurwerk.request_context"]
     assert context["resolved_model"] == "copilot-nes-oct" and context["upstream_authority"] == host
     assert context["request_text_inspection"] == "scanned"
+
+
+@pytest.mark.parametrize(
+    "markers,accepted",
+    [
+        (["area", "/edit", "edit", "/area"], False),
+        (["edit", "/edit"], False),
+        (["area", "edit", "/edit"], False),
+        (["area", "edit", "/area", "area", "/edit", "/area"], False),
+        (["/edit", "area", "edit", "edit", "/edit", "/edit", "/area", "edit"], True),
+    ],
+)
+async def test_copilot_nes_requires_an_enclosed_ordered_window(markers, accepted, native_engine):
+    payload = json.loads((FIXTURES / "copilot-nes-request.json").read_text())
+    names = {"area": "area_around_code_to_edit", "edit": "code_to_edit"}
+    lines = [
+        f"<|{'/' if marker.startswith('/') else ''}{names[marker.lstrip('/')]}|>"
+        for marker in markers
+    ]
+    payload["messages"][1]["content"] = "\n".join(["```", *lines, "```"])
+    admission, headers = bound_copilot("chat", _PROXY_HOSTS[0], payload["model"])
+    client, calls = native_engine
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    body = body_request(encoded(payload), policy=admission)
+    if not accepted:
+        with pytest.raises(GatewayPolicyError):
+            await handler.handle(body)
+        assert not calls
+        return
+    result = await handler.handle(body)
+    assert result is not None and result.HasField("request_body") and len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "suffix,on_finish",
+    [("<", False), ("<", True), ("<NEURWERK_PII_", False), ("<REV_PERSON_", False)],
+)
+async def test_copilot_nes_text_tail_before_choice_finish(suffix, on_finish, native_engine):
+    payload = json.loads((FIXTURES / "copilot-nes-request.json").read_text())
+    model = payload["model"]
+    admission, headers = bound_copilot("chat", _PROXY_HOSTS[1], model)
+    client, _ = native_engine
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    await handler.handle(body_request(encoded(payload), policy=admission))
+    await handler.handle(response_headers("text/event-stream", policy=admission))
+
+    async def send(data, end=False):
+        response = await handler.handle(response_body(data, end_of_stream=end, policy=admission))
+        assert response is not None
+        return response.response_body.response.body_mutation.streamed_response.body
+
+    first = diagnostic_chunk({"content": "owner = " + REVERSIBLE_TOKEN[:12]}, model=model)
+    assert not await send(first[:13])
+    emitted = await send(first[13:])
+    remainder = REVERSIBLE_TOKEN[12:] + " " + suffix
+    if not on_finish:
+        emitted += await send(diagnostic_chunk({"content": remainder}, model=model))
+    finish = diagnostic_chunk({"content": remainder} if on_finish else {}, "stop", model=model)
+    if suffix != "<":
+        with pytest.raises((InvalidReversalError, ValueError), match="incomplete"):
+            await send(finish)
+        return
+    emitted += await send(finish)
+    choices = [
+        json.loads(e.data)["choices"][0] for e in SseDecoder().feed(emitted.decode(), final=True)
+    ]
+    assert "".join(c["delta"].get("content", "") for c in choices[:-1]) == "owner = Jane Doe <"
+    assert all(c["finish_reason"] is None for c in choices[:-1])
+    assert choices[-1]["finish_reason"] == "stop" and not choices[-1]["delta"].get("content")
+    assert await send(b"data: [DO") == b""
+    terminal = await send(b"NE]\n\n", end=True)
+    assert [e.data for e in SseDecoder().feed(terminal.decode(), final=True)] == ["[DONE]"]
 
 
 @pytest.mark.parametrize("host", [*_PROXY_HOSTS, "api.individual.githubcopilot.com"])
