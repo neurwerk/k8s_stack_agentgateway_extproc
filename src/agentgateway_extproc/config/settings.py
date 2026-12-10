@@ -167,6 +167,7 @@ class Settings(BaseSettings):
     image_inspection: ImageInspectionSettings = Field(default_factory=ImageInspectionSettings)
     notice_preferences: NoticePreferencesSettings = Field(default_factory=NoticePreferencesSettings)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "WARNING"
+    request_capture_expires: int = Field(default=0, ge=0)
     error_log_level: Literal["info", "debug"] = Field(
         default="info", validation_alias=AliasChoices("ERROR_LOG_LEVEL", "error_log_level")
     )

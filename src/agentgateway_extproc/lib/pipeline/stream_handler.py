@@ -34,6 +34,7 @@ from agentgateway_extproc.lib.pipeline.provider_errors import (
 from agentgateway_extproc.lib.pipeline.reasoning import reasoning_scope
 from agentgateway_extproc.lib.pipeline.request import immediate_response, process_request
 from agentgateway_extproc.lib.pipeline.response import process_response_chunk
+from agentgateway_extproc.lib.request_capture import capture_input
 from agentgateway_extproc.metrics import dispatcher_total, response_transport_total
 from agentgateway_extproc.models.admission import (
     AdmissionEnvelope,
@@ -108,6 +109,7 @@ class StreamHandler:
         """Initialize state for one HTTP request/response stream."""
         limits = settings or Settings()
         self.debug_logging = limits.log_level == "DEBUG"
+        self.capture_expires = limits.request_capture_expires
         self.debug_errors = limits.error_log_level == "debug"
         self.request_diagnostic: str | None = None
         self.failed_response: object = None
@@ -378,6 +380,17 @@ class StreamHandler:
             return immediate_response(400, '{"error":"request headers required"}')
         if self.request_processed:
             return immediate_response(400, '{"error":"unexpected request body"}')
+        if self.capture_expires:
+            capture_input(
+                self.capture_expires,
+                self.admission,
+                request.request_body.body,
+                complete=request.request_body.end_of_stream
+                and (
+                    "content-length" not in self.request_headers
+                    or self.request_headers["content-length"] == str(len(request.request_body.body))
+                ),
+            )
         if not request.request_body.end_of_stream or (
             "content-length" in self.request_headers
             and int(self.request_headers["content-length"]) != len(request.request_body.body)
