@@ -24,7 +24,7 @@ _SENSITIVE = re.compile(
     re.I,
 )
 _CREDENTIAL_VALUE = re.compile(
-    r"\b(?:bearer\s+|basic\s+|gh[pousr]_|github_pat_|sk-[A-Za-z0-9]|eyJ[\w-]+\.)"
+    r"\b(?:bearer\s+|basic\s+|gh[pousr]_|github_pat_|sk-[A-Za-z0-9]|eyJ[\w-])"
     r"|\b(?:set-cookie|cookie)\s*:|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"
     r"|(?:password|passwd|secret|credential|api[-_]?key|token|assertion|code|verifier)"
     r"""[\s"'\\]*(?:=|:|%3[dDaA])""",
