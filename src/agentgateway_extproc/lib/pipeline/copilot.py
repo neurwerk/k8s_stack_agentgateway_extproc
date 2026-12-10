@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from agentgateway_extproc.gen import ext_proc_pb2
 from agentgateway_extproc.lib.masking.reversal import placeholder_entity_prefixes
 from agentgateway_extproc.lib.pipeline.copilot_stream import CopilotCompletionStream
+from agentgateway_extproc.lib.pipeline.copilot_suggestions import is_nes_route
 from agentgateway_extproc.lib.pipeline.copilot_tool_stream import CopilotDiagnosticStream
 from agentgateway_extproc.lib.pipeline.copilot_tools import (
     diagnostic_conversation,
@@ -208,7 +209,7 @@ async def process_copilot_request(
     if (
         request.model != context.resolved_model
         or not context.pii_policy.enabled
-        or context.content_tracing_enabled
+        or (context.content_tracing_enabled and (kind != "chat" or is_nes_route(context)))
     ):
         raise GatewayPolicyError("permission_denied")
     handler.response_api_kind = kind
