@@ -134,7 +134,7 @@ class ChatChunkChoice(ResponseModel):
 
     index: ChoiceIndex
     delta: ChatDelta
-    finish_reason: FinishReason | None
+    finish_reason: FinishReason | None = None
     logprobs: None = None
     native_finish_reason: Identifier | None = None
 

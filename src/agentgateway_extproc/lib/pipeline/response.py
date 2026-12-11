@@ -706,7 +706,7 @@ class SseResponseProcessor:
         """Release retained edit text while its choice is still open on the client."""
         tails = []
         for choice in payload["choices"]:
-            if choice["finish_reason"] is None:
+            if choice.get("finish_reason") is None:
                 continue
             key = f"chat:{choice['index']}:content"
             stripper = self._guard_strippers.pop(key, None)

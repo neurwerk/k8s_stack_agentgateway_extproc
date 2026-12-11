@@ -201,7 +201,7 @@ def test_ollama_timings_are_numeric_metadata_only():
             ChatChunk.model_validate(chunk)
 
 
-async def test_ollama_final_timings_pass_through_stream(admission, reasoning_engine):
+async def test_chat_stream_restores_content_and_keeps_final_timings(admission, reasoning_engine):
     engine_client, _ = reasoning_engine
     handler = StreamHandler(engine_client)
     for message in request_messages(admission, "chat", stream=True):
@@ -209,6 +209,8 @@ async def test_ollama_final_timings_pass_through_stream(admission, reasoning_eng
     handler.response_notice_allowed = False
     await handler.handle(response_headers("text/event-stream", policy=admission))
     events = stream_events("chat")
+    for event in events[1:3]:
+        del event["choices"][0]["finish_reason"]
     events[-2]["timings"] = {"prompt_n": 509, "prompt_ms": 254, "predicted_ms": 257}
     emitted = b""
     for event in events:
@@ -222,6 +224,9 @@ async def test_ollama_final_timings_pass_through_stream(admission, reasoning_eng
     assert reply.response_body.response.body_mutation.streamed_response.end_of_stream
     emitted += reply.response_body.response.body_mutation.streamed_response.body
     frames = SseDecoder().feed(emitted.decode(), final=True)
+    choices = [choice for frame in frames[:-1] for choice in json.loads(frame.data)["choices"]]
+    assert "".join(choice["delta"].get("content") or "" for choice in choices) == "Jane Doe"
+    assert choices[-1]["finish_reason"] == "stop"
     assert json.loads(frames[-2].data)["timings"] == events[-2]["timings"]
     assert frames[-1].data == "[DONE]"
 

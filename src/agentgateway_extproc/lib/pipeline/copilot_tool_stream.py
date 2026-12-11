@@ -82,8 +82,9 @@ class CopilotDiagnosticStream:
             or (self._profile.tools and delta.get("content"))
         ):
             raise InvalidReversalError
-        finished = choice["finish_reason"] is not None
-        if finished and bool(self._profile.tools) != (choice["finish_reason"] == "tool_calls"):
+        finish_reason = choice.get("finish_reason")
+        finished = finish_reason is not None
+        if finished and bool(self._profile.tools) != (finish_reason == "tool_calls"):
             raise InvalidReversalError
         guarded = self._guard.feed(
             delta.get("content") or "", final=finished, allow_literal_lt=True
