@@ -157,6 +157,7 @@ class PiiPolicy(AdmissionModel):
     """Select the existing Engine policy switch, not an arbitrary policy override."""
 
     enabled: bool
+    observe: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class LocalDispatchTarget(AdmissionModel):
@@ -293,7 +294,9 @@ class AdmissionEnvelope(AdmissionModel):
             dispatch_binding_id=context.binding_id,
             dispatch_destination_id=model,
             target_credential_mode=context.provider_credential_source,
-            pii_policy=PiiPolicy(enabled=policy.models[model]),
+            pii_policy=PiiPolicy(
+                enabled=bool(policy.models[model]), observe=policy.models[model] == "observe"
+            ),
             content_tracing_enabled=binding.content_tracing_enabled,
             billing_classification=(
                 "global_api" if context.provider_credential_source == "global" else "unknown"
@@ -344,7 +347,9 @@ class AdmissionEnvelope(AdmissionModel):
             destination_id=policy.destination_id,
             dispatch_binding_id=context.binding_id,
             dispatch_destination_id=policy.destination_id,
-            pii_policy=PiiPolicy(enabled=policy.pii_enabled),
+            pii_policy=PiiPolicy(
+                enabled=bool(policy.pii_enabled), observe=policy.pii_enabled == "observe"
+            ),
             content_tracing_enabled=policy.content_tracing_enabled,
         )
 

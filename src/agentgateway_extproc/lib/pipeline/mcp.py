@@ -600,7 +600,7 @@ def _mcp_pii_enabled(handler: StreamHandler) -> bool:
     policy = handler.destination_policy
     if not isinstance(policy, McpDestinationPolicy):
         raise McpProtocolError("MCP response has no destination policy")
-    return policy.pii_enabled
+    return policy.pii_enabled is True
 
 
 def validate_mcp_empty_response(handler: StreamHandler) -> None:

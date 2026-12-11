@@ -174,8 +174,14 @@ class StreamHandler:
         self.request_nonce: bytes | None = None
         self.response_processing_enabled = True
         self.text_pii_enabled = True
+        self.text_pii_observe = False
         self.reasoning_digests: set[str] = set()
         self._dispatch_outcomes: set[str] = set()
+
+    @property
+    def restore_placeholders(self) -> bool:
+        """Only enforcing destinations create reversible placeholders."""
+        return self.text_pii_enabled and not self.text_pii_observe
 
     def clear_sensitive_state(self) -> None:
         """Discard request-scoped plaintext reversal material."""

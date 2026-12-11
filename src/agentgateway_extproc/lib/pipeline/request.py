@@ -149,6 +149,7 @@ async def process_request(
     model_id: str | None = None
     visual_findings: VisualFindings | None = None
     if policy.destination_kind == "mcp":
+        handler.text_pii_observe = policy.pii_enabled == "observe"
         handler.response_api_kind = "mcp"
         if handler.mcp_headers is None:
             raise ValueError("validated MCP headers are unavailable")  # noqa: TRY003
@@ -273,8 +274,9 @@ async def process_request(
         handler.text_pii_enabled = (
             handler.request_context.pii_policy.enabled
             if handler.request_context is not None
-            else policy.models[model_id]
+            else bool(policy.models[model_id])
         )
+        handler.text_pii_observe = policy.models[model_id] == "observe"
         handler.mcp_sources = collect_sources(
             segment.text for segment in extract_request(request).segments
         )
@@ -528,7 +530,7 @@ async def process_request(
             request_nonce=handler.request_nonce,
         )
         handler.record_dispatch("model_analyzed")
-    if handler.text_pii_enabled or not handler.mcp_sources:
+    if not handler.text_pii_observe and (handler.text_pii_enabled or not handler.mcp_sources):
         request = _literalize_request_placeholders(request)
     try:
         if converted:
@@ -538,6 +540,7 @@ async def process_request(
                     request,
                     session_key,
                     document=True,
+                    text_pii_observe=handler.text_pii_observe,
                     text_pii_enabled=handler.text_pii_enabled,
                     mcp_sources=handler.mcp_sources,
                     destination_model=model_id,
@@ -549,6 +552,7 @@ async def process_request(
                     request,
                     session_key,
                     document=True,
+                    text_pii_observe=handler.text_pii_observe,
                     text_pii_enabled=handler.text_pii_enabled,
                     mcp_sources=handler.mcp_sources,
                     destination_model=model_id,
@@ -558,13 +562,14 @@ async def process_request(
             reply = await client.analyze_request(
                 request,
                 session_key,
+                text_pii_observe=handler.text_pii_observe,
                 text_pii_enabled=handler.text_pii_enabled,
                 mcp_sources=handler.mcp_sources,
                 destination_model=model_id,
                 correlation_id=handler.correlation_id,
             )
         validate_request_mutation(request, reply)
-        if handler.text_pii_enabled:
+        if handler.restore_placeholders:
             validate_reversal(request, reply)
         # Nonterminal replies also carry content classification in route_class.
         if handler.admission is not None and reply.decision == "reroute":
@@ -700,8 +705,10 @@ async def process_request(
         except DocumentError as exc:
             return _image_policy_block(handler, exc)
     transformed = reply.request
-    if (handler.text_pii_enabled or handler.mcp_sources) and isinstance(
-        request, EngineChatRequest | EngineResponsesRequest
+    if (
+        not handler.text_pii_observe
+        and (handler.text_pii_enabled or handler.mcp_sources)
+        and isinstance(request, EngineChatRequest | EngineResponsesRequest)
     ):
         transformed = inject_guard_instruction(
             cast(EngineChatRequest | EngineResponsesRequest, transformed)

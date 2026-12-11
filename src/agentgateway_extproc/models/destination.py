@@ -34,6 +34,9 @@ class DestinationModel(BaseModel):
     account_email: str | None = None
 
 
+type TextPiiSelector = bool | Literal["observe"]
+
+
 class ModelDestinationPolicy(DestinationModel):
     """Select independent PII and attachment behavior from a trusted model catalog."""
 
@@ -43,7 +46,7 @@ class ModelDestinationPolicy(DestinationModel):
     credential_context_version: Literal["1"] | None = None
     credential_id: str | None = None
     credential_kind: Literal["personal", "managed"] | None = None
-    models: FrozenMap[ModelId, bool] = Field(min_length=1, max_length=256)
+    models: FrozenMap[ModelId, TextPiiSelector] = Field(min_length=1, max_length=256)
     attachment_modes: FrozenMap[ModelId, Literal["block", "extract", "process", "passthrough"]] = (
         Field(default_factory=dict, max_length=256)
     )
@@ -277,7 +280,7 @@ class McpDestinationPolicy(DestinationModel):
         max_length=48,
         pattern=r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$",
     )
-    pii_enabled: bool
+    pii_enabled: TextPiiSelector
     content_tracing_enabled: bool = False
     contextforge: bool = False
     source_class: str = Field(
