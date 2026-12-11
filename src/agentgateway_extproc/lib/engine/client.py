@@ -151,6 +151,7 @@ class EngineClient:
         *,
         document: bool = False,
         text_pii_enabled: bool = True,
+        text_pii_observe: bool = False,
         visual_findings: VisualFindings | None = None,
         mcp_sources: list[str] | None = None,
         destination_model: str | None = None,
@@ -170,7 +171,11 @@ class EngineClient:
             "text_pii_enabled": text_pii_enabled,
             "attachments_present": extracted.attachments_present,
         }
-        wire.update(_analysis_controls(document, text_pii_enabled, visual_findings, sources))
+        wire.update(
+            _analysis_controls(
+                document, text_pii_enabled, visual_findings, sources, text_pii_observe
+            )
+        )
         if destination_model is not None:
             wire["destination_model"] = destination_model
         try:
@@ -190,6 +195,8 @@ class EngineClient:
             try:
                 payload = _parse_reply_json(content)
                 reply = _rebuild_reply(payload, extracted, sources, text_pii_enabled)
+                if text_pii_observe:
+                    _validate_observe_reply(reply, request, sources, len(extracted.segments))
                 _validate_visual_reply(reply, request, visual_findings, text_pii_enabled)
                 _validate_source_reply(reply, request, sources, text_pii_enabled)
             except InvalidEngineReplyError:
@@ -217,13 +224,19 @@ class EngineClient:
 
 
 def _analysis_controls(
-    document: bool, text_pii_enabled: bool, findings: VisualFindings | None, sources: list[str]
+    document: bool,
+    text_pii_enabled: bool,
+    findings: VisualFindings | None,
+    sources: list[str],
+    observe: bool,
 ) -> dict[str, object]:
     if (findings is not None and not document) or (
         findings is None and not text_pii_enabled and not sources
     ):
         raise ValueError("visual controls require the document envelope")  # noqa: TRY003
     controls: dict[str, object] = {}
+    if observe:
+        controls["text_pii_observe"] = True
     if sources:
         controls["mcp_sources"] = sources
     if findings is not None:
@@ -275,6 +288,27 @@ def _rebuild_reply(
     ):
         raise InvalidEngineReplyError
     return reply
+
+
+def _validate_observe_reply(
+    reply: EngineReply, request: EngineRequest, sources: list[str], segment_count: int
+) -> None:
+    if reply.decision == "block":
+        return
+    independent_entities = {"FACE", *sources}
+    if (
+        reply.request != request
+        or reply.reversal
+        or not reply.analysis.scan_performed
+        or reply.analysis.cached_decision_applied
+        or reply.analysis.text_leaf_count != segment_count
+        or any(
+            row.action != "pass"
+            for row in reply.report.rows
+            if row.entity_type not in independent_entities
+        )
+    ):
+        raise InvalidEngineReplyError
 
 
 def _validate_visual_reply(

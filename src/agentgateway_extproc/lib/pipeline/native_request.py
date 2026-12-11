@@ -77,6 +77,7 @@ async def process_native_request(  # noqa: C901
     )
     handler.expected_response_format = "sse" if streaming else "json"
     handler.text_pii_enabled = context.pii_policy.enabled
+    handler.text_pii_observe = context.pii_policy.observe
     handler.response_notice_allowed = False
     handler.response_structured_json = bool(
         isinstance(request, GoogleRequest)
@@ -89,7 +90,7 @@ async def process_native_request(  # noqa: C901
     )
     handler.request_body_chunks.clear()
     if context.pii_policy.enabled or handler.mcp_sources:
-        if handler.text_pii_enabled:
+        if handler.restore_placeholders:
             request = cast(
                 AnthropicRequest | GoogleRequest, _literalize_request_placeholders(request)
             )
@@ -107,12 +108,13 @@ async def process_native_request(  # noqa: C901
             request,
             key,
             text_pii_enabled=handler.text_pii_enabled,
+            text_pii_observe=handler.text_pii_observe,
             mcp_sources=handler.mcp_sources,
             destination_model=context.destination_id,
             correlation_id=handler.correlation_id,
         )
         validate_request_mutation(request, reply)
-        if handler.text_pii_enabled:
+        if handler.restore_placeholders:
             validate_reversal(request, reply)
         # Nonterminal replies also carry content classification in route_class.
         if reply.decision == "reroute":
@@ -125,8 +127,9 @@ async def process_native_request(  # noqa: C901
         handler.reversal_entity_prefixes = placeholder_entity_prefixes(handler.reversal_map)
         handler.request_stats = RequestStats(reply.report, reply.analysis, reply.decision)
         data = reply.request.model_dump(mode="json", exclude_unset=True)
-        _inject_guard(data, kind)
-        handler.guard_injected = True
+        if not handler.text_pii_observe:
+            _inject_guard(data, kind)
+            handler.guard_injected = True
         handler.record_dispatch("model_analyzed")
     else:
         data = request.model_dump(mode="json", exclude_unset=True)

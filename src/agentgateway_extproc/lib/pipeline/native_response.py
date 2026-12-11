@@ -382,7 +382,7 @@ class NativeSseProcessor:
 
         if self.handler.guard_injected:
             value = self.guards.setdefault(key, GuardStreamStripper()).feed(value, final=final)
-        if not self.handler.text_pii_enabled:
+        if not self.handler.restore_placeholders:
             if final:
                 self.guards.pop(key, None)
             return value

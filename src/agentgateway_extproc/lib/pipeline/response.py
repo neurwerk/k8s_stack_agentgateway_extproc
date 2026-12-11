@@ -114,7 +114,7 @@ def _reverse_complete(
 ) -> str:
     """Reverse placeholders in one complete semantic string."""
     guarded = strip_guard_instruction(value) if handler.guard_injected else value
-    if not handler.text_pii_enabled:
+    if not handler.restore_placeholders:
         return guarded
     rewriter = PlaceholderStreamRewriter(
         handler.reversal_map,
@@ -315,7 +315,7 @@ def _is_function_arguments_path(
 
 def _reverse_nested_json(handler: StreamHandler, value: str) -> str:
     """Reverse semantic values in a complete JSON-encoded protocol string."""
-    if not handler.text_pii_enabled:
+    if not handler.restore_placeholders:
         return value
     guarded = strip_guard_instruction(value) if handler.guard_injected else value
     if guarded == value and not RESERVED_PLACEHOLDER_PREFIX_RE.search(value):
@@ -362,7 +362,7 @@ def process_json_response(handler: StreamHandler, text: str) -> str:
         )
     if not handler.response_structured_json:
         _reverse_human_json_text(handler, payload)
-    if handler.text_pii_enabled:
+    if handler.restore_placeholders:
         payload = _reverse_json_values(handler, payload)
     notice = _render_handler_notice(handler)
     transformed_target = _json_notice_target(handler, payload)
@@ -651,7 +651,7 @@ class SseResponseProcessor:
         return "".join(output)
 
     def _reject_event_metadata(self, event: SseEvent) -> None:
-        if not self._handler.text_pii_enabled:
+        if not self._handler.restore_placeholders:
             return
         for name, value in event.lines:
             if name != "data" and (
@@ -691,7 +691,7 @@ class SseResponseProcessor:
             self._transform_responses(payload)
         else:
             self._transform_chat(payload)
-        if self._handler.text_pii_enabled:
+        if self._handler.restore_placeholders:
             validated = _reverse_json_values(self._handler, payload)
             payload.clear()
             payload.update(validated)
@@ -825,7 +825,7 @@ class SseResponseProcessor:
             self._select_responses_snapshot_target(payload)
             if not self._handler.response_structured_json:
                 self._reverse_responses_event_text(payload)
-            if self._handler.text_pii_enabled:
+            if self._handler.restore_placeholders:
                 transformed = _reverse_json_values(self._handler, payload)
                 payload.clear()
                 payload.update(transformed)
@@ -895,7 +895,7 @@ class SseResponseProcessor:
         if self._handler.guard_injected:
             guard_stripper = self._guard_strippers.setdefault(key, GuardStreamStripper())
             guarded = guard_stripper.feed(value)
-        if not self._handler.text_pii_enabled:
+        if not self._handler.restore_placeholders:
             payload[field] = guarded
             return
         rewriter = self._rewriters.setdefault(
