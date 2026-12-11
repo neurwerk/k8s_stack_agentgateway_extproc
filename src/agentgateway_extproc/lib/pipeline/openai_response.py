@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from neurwerk_request_segments.reasoning import CHAT_REASONING_FIELDS
 
 from agentgateway_extproc.lib.json_limits import strict_json_loads
+from agentgateway_extproc.lib.pipeline.ovh_chat import ovh_chat_chunk
 from agentgateway_extproc.lib.pipeline.reasoning import (
     ChatReasoningTracker,
     response_reasoning_digest,
@@ -211,12 +212,14 @@ class OpenAIStreamValidator:
         kind: str,
         *,
         openrouter: bool = False,
+        ovh_deepseek: bool = False,
         local_created_drift: bool = False,
         max_tool_calls: int = 32,
     ) -> None:
         """Keep only stream-local identities, hashes and incomplete tool arguments."""
         self.kind = kind
         self.openrouter = openrouter
+        self.ovh_deepseek = ovh_deepseek
         self.local_created_drift = local_created_drift
         self.max_tool_calls = max_tool_calls
         self._tool_call_count = 0
@@ -266,7 +269,12 @@ class OpenAIStreamValidator:
         if self.kind == "chat":
             if event.event != "message":
                 raise InvalidReversalError("unsupported Chat SSE event")
-            self._chat(ChatChunk.model_validate(payload))
+            chunk = (
+                ovh_chat_chunk(payload, set(self.tools))
+                if self.ovh_deepseek
+                else ChatChunk.model_validate(payload)
+            )
+            self._chat(chunk)
         else:
             self._responses(event, payload)
 
