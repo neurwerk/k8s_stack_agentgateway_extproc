@@ -25,6 +25,7 @@ from agentgateway_extproc.lib.pipeline.openai_response import (
     OpenAIStreamValidator,
     validate_json_response,
 )
+from agentgateway_extproc.lib.pipeline.ovh_chat import is_ovh_deepseek
 from agentgateway_extproc.lib.pipeline.reasoning import response_receipts
 from agentgateway_extproc.lib.pipeline.sse import SseDecoder, SseEvent
 from agentgateway_extproc.metrics import invalid_placeholder_total
@@ -594,6 +595,7 @@ class SseResponseProcessor:
             OpenAIStreamValidator(
                 handler.response_api_kind,
                 openrouter=handler.admission.request_context.provider_id == "openrouter",
+                ovh_deepseek=is_ovh_deepseek(handler.request_context),
                 local_created_drift=_local_chat_dispatch(handler),
                 max_tool_calls=handler.max_tool_calls_per_response,
             )

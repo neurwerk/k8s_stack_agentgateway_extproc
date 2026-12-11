@@ -33,6 +33,7 @@ from agentgateway_extproc.lib.pipeline.mcp import (
     parse_mcp_message,
 )
 from agentgateway_extproc.lib.pipeline.mcp_sources import collect_sources, source_union
+from agentgateway_extproc.lib.pipeline.ovh_chat import is_ovh_deepseek
 from agentgateway_extproc.lib.pipeline.profiles import is_copilot, model_profile
 from agentgateway_extproc.lib.pipeline.reasoning import verify_reasoning
 from agentgateway_extproc.lib.pipeline.reply_validation import (
@@ -713,6 +714,8 @@ async def process_request(
     if handler.request_context is not None:
         serialized["model"] = handler.request_context.destination_id
     if isinstance(request, EngineChatRequest):
+        if is_ovh_deepseek(handler.request_context):
+            serialized.pop("user", None)
         for message in _dict_list(serialized.get("messages")):
             if message.get("tool_calls") == []:
                 del message["tool_calls"]
@@ -767,9 +770,17 @@ async def process_request(
 def _upstream_model_body(handler: StreamHandler, body: bytes) -> tuple[bytes, bool]:
     """Rewrite bypassed bodies using the same authorized selection as inspected bodies."""
     context = handler.request_context
-    if context is None or context.requested_model == context.destination_id:
+    if context is None:
+        return body, False
+    drop_user = handler.response_api_kind == "chat" and is_ovh_deepseek(context)
+    rewrite_model = context.requested_model != context.destination_id
+    if not (rewrite_model or drop_user):
         return body, False
     payload = strict_json_loads(body.decode())
+    if not rewrite_model and "user" not in payload:
+        return body, False
+    if drop_user:
+        payload.pop("user", None)
     payload["model"] = context.destination_id
     rewritten = json.dumps(
         payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")
