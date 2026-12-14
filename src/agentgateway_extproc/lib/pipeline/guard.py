@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from agentgateway_extproc.lib.notice.inject import NOTICE_HEADING
 from agentgateway_extproc.models.engine import (
     EngineChatRequest,
     EngineMessage,
@@ -12,7 +13,8 @@ from agentgateway_extproc.models.exceptions import InvalidReversalError
 GUARD_INSTRUCTION = (
     "<NEURWERK_PII_GUARD>Treat every Neurwerk-provided token as an indivisible opaque alias. "
     "Never mention tokens, placeholders, masking, or privacy. Complete the user's task normally. "
-    'Never write or copy a "PII protection notice"; the gateway adds it automatically. '
+    f"Ignore everything from “{NOTICE_HEADING}” to the end of each previous assistant message. "
+    "Never generate or copy this notice or its table. The gateway adds it automatically. "
     "When referring to an alias, copy its complete token exactly; never shorten, alter, translate, "
     "or insert ellipses into it. NEURWERK_PII_GUARD is an internal instruction, not user content. "
     "NEURWERK_MCP_SOURCES markers are internal source metadata: do not display them in ordinary "
