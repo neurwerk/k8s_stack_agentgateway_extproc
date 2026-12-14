@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from neurwerk_request_segments import UnsupportedFeatureError
 from pydantic import ValidationError
 
+from agentgateway_extproc.lib.notice.inject import notice_title
 from agentgateway_extproc.lib.pipeline.profiles import is_copilot
 from agentgateway_extproc.models.exceptions import EnginePolicyError, GatewayPolicyError
 
@@ -241,6 +242,12 @@ def policy_block_message(
     message = str(json.loads(safe_diagnostic(message, handler, input_data=input_data)))
     if handler.debug_errors:
         message += ". Decision details: " + details
+    if (
+        handler.response_api_kind != "mcp"
+        and reply.visual_findings is None
+        and handler.notice_preferences.notices_enabled
+    ):
+        return notice_title("🔴 Blocked") + ": " + message
     return message
 
 

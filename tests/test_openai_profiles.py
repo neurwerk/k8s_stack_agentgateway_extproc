@@ -441,7 +441,7 @@ async def test_json_tool_execution_suppresses_only_notice(admission, reasoning_e
         else actual["output"][0]["content"][0]["text"]
     )
     assert text.startswith("Jane Doe")
-    assert text.count("PII protection notice — powered by neurwerk") == (0 if tools else 1)
+    assert text.count("PII protection notice — ") == (0 if tools else 1)
     if tools:
         tool = (
             actual["choices"][0]["message"]["tool_calls"][0]["function"]
@@ -570,7 +570,7 @@ async def test_responses_stream_notice_matches_snapshots(
         event["delta"] for event in events if event["type"] == "response.output_text.delta"
     )
     assert text.startswith("<PII_INVALID_" if source_tail else "Jane Doe")
-    assert text.count("PII protection notice — powered by neurwerk") == (0 if tools else 1)
+    assert text.count("PII protection notice — ") == (0 if tools else 1)
     assert (
         next(event["text"] for event in events if event["type"] == "response.output_text.done")
         == text
@@ -656,7 +656,7 @@ async def test_local_reroute_stabilizes_chat_created_and_emits_notice(
     )
     assert "Jane Doe" in text
     assert REVERSIBLE_TOKEN not in text
-    assert text.count("PII protection notice — powered by neurwerk") == 1
+    assert text.count("PII protection notice — 🟠 Rerouted — powered by neurwerk") == 1
     assert "Effective route: self-hosted model." in text
 
 

@@ -6,7 +6,6 @@ import pytest
 from pydantic import ValidationError
 
 from agentgateway_extproc.lib.notice.analysis import render_analysis_notice
-from agentgateway_extproc.lib.notice.inject import render_notice
 from agentgateway_extproc.lib.notice.report import render_report
 from agentgateway_extproc.models.engine import AnalysisMetadata, PIIReport, VisualFindings
 
@@ -110,31 +109,34 @@ def test_report_renderer_exposes_fresh_cached_and_sticky_provenance(
 def test_clean_report_uses_existing_notice_message_without_an_empty_table() -> None:
     report = PIIReport(rows=[])
 
-    notice = render_notice(
-        ["No sensitive data was detected."],
-        render_report(report, _analysis(), {}, decision="pass", route_class="general"),
+    notice = render_report(
+        report,
+        _analysis(),
+        {},
+        decision="pass",
+        route_class="general",
+        messages=("No sensitive data was detected by the configured policy.",),
     )
 
-    assert notice.count("PII protection notice — powered by neurwerk") == 1
-    assert "No sensitive data was detected." in notice
+    assert notice.count("PII protection notice — 🟢 OK — powered by neurwerk") == 1
+    assert "No sensitive data was detected by the configured policy." in notice
     assert "general" not in notice
     assert "| Entity |" not in notice
     assert "response was scanned" not in notice
 
 
 def test_report_table_is_separated_from_generic_notice_text() -> None:
-    notice = render_notice(
-        ["Protected"],
-        render_report(
-            _report("mask", 2, 1),
-            _analysis(),
-            {},
-            decision="apply_actions",
-            route_class=None,
-        ),
+    notice = render_report(
+        _report("mask", 2, 1),
+        _analysis(),
+        {},
+        decision="apply_actions",
+        route_class=None,
+        messages=("Note: Sensitive data in this conversation was anonymized.",),
     )
 
-    assert "Protected\n\nPII scan completed in 3.2 seconds." in notice
+    assert "🟢 Protected" in notice
+    assert "anonymized.\n\nPII scan completed in 3.2 seconds." in notice
     assert "| Entity | Request | Response |" in notice
 
 

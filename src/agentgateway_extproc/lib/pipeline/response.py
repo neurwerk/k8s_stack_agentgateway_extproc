@@ -511,8 +511,10 @@ def _render_handler_notice(handler: StreamHandler) -> str:
         else []
     )
     if not handler.notice_preferences.notices_enabled:
-        return render_notice(mandatory, "")
-    report = ""
+        return render_notice(mandatory, status="🟠 Warning")
+    safety_messages = handler.safety_notice_messages
+    if safety_messages and _image_notice_visible(handler):
+        mandatory.extend(safety_messages)
     messages = handler.notice_messages
     if stats := handler.request_stats:
         preferences = handler.notice_preferences
@@ -530,7 +532,7 @@ def _render_handler_notice(handler: StreamHandler) -> str:
             visible = visible and face_status_visible(faces.scan_status, faces.count, preferences)
         if not visible:
             messages = []
-        report = render_report(
+        return render_report(
             stats.report,
             stats.analysis,
             handler.restored_counts,
@@ -540,14 +542,10 @@ def _render_handler_notice(handler: StreamHandler) -> str:
             text_pii_enabled=handler.text_pii_enabled,
             images_forwarded=stats.images_forwarded,
             preferences=preferences,
+            messages=tuple(messages),
+            warnings=tuple(mandatory),
         )
-    # Image-policy notices describe a successful decision to withhold pixels.
-    # Use the validated report and scan facts, not the wording of the notice,
-    # to decide whether that action and its face category may be displayed.
-    safety_messages = handler.safety_notice_messages
-    if safety_messages and not _image_notice_visible(handler):
-        safety_messages = []
-    return render_notice([*messages, *safety_messages, *mandatory], report)
+    return render_notice([*messages, *mandatory], status="🟠 Warning")
 
 
 def _image_notice_visible(handler: StreamHandler) -> bool:
