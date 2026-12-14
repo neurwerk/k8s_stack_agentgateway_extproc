@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
-NOTICE_HEADING = "PII protection notice — powered by neurwerk"
+NOTICE_HEADING = "PII protection notice"
 
 
-def render_notice(messages: list[str], report: str = "") -> str:
-    """Combine non-empty engine messages and a report under the existing heading."""
+def notice_title(status: str) -> str:
+    """Keep the prefix stable for the guard and chat clients."""
+    return f"{NOTICE_HEADING} — {status} — powered by neurwerk"
+
+
+def render_notice(messages: list[str], report: str = "", *, status: str) -> str:
+    """Keep important messages visible even when the report is collapsed."""
     sections = [message.strip() for message in messages if message.strip()]
-    if rendered_report := report.strip():
-        sections.append(rendered_report)
-    return f"\n\n---\n{NOTICE_HEADING}\n" + "\n\n".join(sections) if sections else ""
+    if report := report.strip():
+        sections.append(f"<details>\n<summary>Show details</summary>\n\n{report}\n\n</details>")
+    if not sections:
+        return ""
+    return f"\n\n---\n**{notice_title(status)}**\n\n" + "\n\n".join(sections)

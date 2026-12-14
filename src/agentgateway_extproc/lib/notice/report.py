@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from agentgateway_extproc.lib.notice.analysis import render_analysis_notice
+from agentgateway_extproc.lib.notice.inject import render_notice
 from agentgateway_extproc.lib.notice.preferences import DEFAULT_PREFERENCES, NoticePreferences
 from agentgateway_extproc.models.engine import (
     AnalysisMetadata,
@@ -23,30 +24,19 @@ def render_report(
     text_pii_enabled: bool = True,
     images_forwarded: bool | None = None,
     preferences: NoticePreferences = DEFAULT_PREFERENCES,
+    messages: tuple[str, ...] = (),
+    warnings: tuple[str, ...] = (),
 ) -> str:
     """Render provenance and per-entity counts without including literal PII."""
     if not preferences.notices_enabled:
         return ""
-    lines: list[str] = []
-    if preferences.show_timing and (operational := render_analysis_notice(analysis)):
-        lines.append(operational)
-    if visual_findings is not None:
-        faces = visual_findings.faces
-        show_face_status = face_status_visible(faces.scan_status, faces.count, preferences)
-        if not text_pii_enabled and show_face_status:
-            lines.append("Text PII analysis was disabled.")
-        if show_face_status:
-            lines.append(
-                f"Face scan completed: {faces.count} detected."
-                if faces.scan_status == "complete"
-                else "Faces were not scanned."
-                if faces.scan_status == "not_scanned"
-                else "Face scan failed."
-            )
+    alerts, lines = _scan_sections(
+        messages, warnings, analysis, visual_findings, text_pii_enabled, preferences
+    )
     rows = [row for row in report.rows if row_visible(row, preferences)]
     show_result = bool(rows) or (not report.rows and decision == "pass" and preferences.show_no_pii)
     if show_result and analysis.source == "cached_decision":
-        lines.append(
+        alerts.append(
             "Entity rows describe the cached policy decision; current-request PII analysis "
             "was skipped."
         )
@@ -54,9 +44,22 @@ def render_report(
         lines.append(
             "Routing includes a cached policy decision; entity rows describe the current request."
         )
-    if decision == "reroute" and route_class and preferences.show_reroutes:
+    rerouted = decision == "reroute" and preferences.show_reroutes
+    passed = "Sensitive data was detected and passed through by policy."
+    if any(row.action == "pass" for row in rows) and passed not in alerts and decision != "block":
+        alerts.append(passed)
+    if any(row.action == "text-only" for row in rows) and not warnings and decision != "block":
+        alerts.append("Images were withheld. Only extracted text was forwarded.")
+    scanned = (
+        analysis.scan_performed
+        and text_pii_enabled
+        and show_result
+        and len(rows) == len(report.rows)
+    )
+    status = _status(rows, decision, rerouted, bool(alerts), scanned)
+    if rerouted and route_class:
         route_label = "self-hosted model" if route_class == "local" else f"`{route_class}`"
-        lines.append(f"Effective route: {route_label}.")
+        alerts.append(f"Effective route: {route_label}.")
     if rows:
         lines.extend(
             [
@@ -73,7 +76,64 @@ def render_report(
                 ],
             ]
         )
-    return "\n".join(lines)
+    return render_notice(alerts, "\n".join(lines), status=status)
+
+
+def _scan_sections(
+    messages: tuple[str, ...],
+    warnings: tuple[str, ...],
+    analysis: AnalysisMetadata,
+    visual_findings: VisualFindings | None,
+    text_pii_enabled: bool,
+    preferences: NoticePreferences,
+) -> tuple[list[str], list[str]]:
+    """Only fold known routine prose. Custom policy messages may contain warnings."""
+    alerts = list(warnings)
+    lines: list[str] = []
+    for message in messages:
+        if message in {
+            "No sensitive data was detected by the configured policy.",
+            "Note: Sensitive data in this conversation was anonymized.",
+        }:
+            lines.extend([message, ""])
+        else:
+            alerts.append(message)
+    if preferences.show_timing and (operational := render_analysis_notice(analysis)):
+        lines.append(operational)
+    if visual_findings is not None:
+        faces = visual_findings.faces
+        if face_status_visible(faces.scan_status, faces.count, preferences):
+            if not text_pii_enabled:
+                alerts.append("Text PII analysis was disabled.")
+            if faces.scan_status == "complete":
+                lines.append(f"Face scan completed: {faces.count} detected.")
+            elif faces.scan_status == "not_scanned":
+                alerts.append("Faces were not scanned.")
+            else:
+                alerts.append("Face scan failed.")
+    return alerts, lines
+
+
+def _status(
+    rows: list[PIIReportRow],
+    decision: str,
+    rerouted: bool,
+    has_alerts: bool,
+    scanned: bool,
+) -> str:
+    """Only claim a clean scan or protection when the visible evidence supports it."""
+    if decision == "block" or any(row.action == "block" for row in rows):
+        return "🔴 Blocked"
+    if rerouted:
+        return "🟠 Rerouted"
+    if has_alerts or any(row.action in {"pass", "text-only"} for row in rows):
+        return "🟠 Warning"
+    if scanned:
+        if any(row.transformed_count for row in rows):
+            return "🟢 Protected"
+        if decision == "pass" and not rows:
+            return "🟢 OK"
+    return "Report"
 
 
 def row_visible(row: PIIReportRow, preferences: NoticePreferences) -> bool:
