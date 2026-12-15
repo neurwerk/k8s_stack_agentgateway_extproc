@@ -1593,6 +1593,21 @@ async def test_copilot_unknown_context_is_rejected_before_analysis(kind, update,
     assert calls == []
 
 
+async def test_copilot_subscription_rejection_logs_only_destination(native_engine, caplog):
+    client, calls = native_engine
+    admission, headers, payload = subscription_turn("chat")
+    payload.update(model="Jane.Doe-private-123", messages="invalid")
+
+    async def requests():
+        yield header_request(headers, policy=admission)
+        yield body_request(encoded(payload), policy=admission)
+
+    replies = [reply async for reply in ExtProcServicer(client).Process(requests(), object())]
+    assert replies[-1].HasField("immediate_response") and not calls
+    assert payload["model"] not in caplog.text
+    assert f"model={COPILOT_SUBSCRIPTION} phase=request_admission" in caplog.text
+
+
 async def test_copilot_claimed_mask_without_changed_text_denies_dispatch(
     engine_reply, engine_client
 ):
