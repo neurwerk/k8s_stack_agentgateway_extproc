@@ -43,6 +43,7 @@ def _socket_handler(client, admission, profile="openai-responses-v1"):
         ("complete", "openai-responses-v1", "result"),
         ("complete", "openai-codex-responses-v1", [{"type": "input_text", "text": "result"}]),
         ("complete", "openai-responses-v1", {"nested": [{"type": "ticket", "value": "result"}]}),
+        ("immutable", "openai-responses-v1", "result"),
         ("incomplete", "openai-responses-v1", "result"),
         ("failed", "openai-responses-v1", "result"),
     ],
@@ -53,7 +54,7 @@ async def test_socket_requires_full_scan_and_rebuilds_metadata(
     payload: dict[str, object] = {
         "model": "example-chat",
         "instructions": "Inspect",
-        "metadata": {"contact": "Jane Doe"},
+        "metadata": {"contact": "support" if scan == "immutable" else "Jane Doe"},
         "tools": [
             {
                 "type": "function",
@@ -63,22 +64,34 @@ async def test_socket_requires_full_scan_and_rebuilds_metadata(
             }
         ],
         "input": [
+            {"role": "user", "id": "Jane Doe" if scan == "immutable" else "msg-1", "content": "Hi"},
             {
                 "type": "function_call",
+                "id": "fc-1",
                 "name": "lookup",
                 "call_id": "c1",
                 "arguments": '{"name":"query"}',
             },
-            {"type": "function_call_output", "call_id": "c1", "output": output},
+            {
+                "type": "function_call_output",
+                "call_id": "c1",
+                "status": "completed",
+                "output": output,
+            },
+            {
+                "type": "reasoning",
+                "id": "rs-1",
+                "summary": [{"type": "summary_text", "text": "Found a match"}],
+            },
         ],
     }
 
     def analyze(request):
         wire = json.loads(request.content)
         assert wire["scope"] == "request"
-        assert {"Inspect", "Jane Doe", "Find person", "approved", "query", "result"} <= {
-            segment["text"] for segment in wire["segments"]
-        }
+        texts = {segment["text"] for segment in wire["segments"]}
+        assert {"Inspect", "Jane Doe", "Find person", "approved", "query", "result"} <= texts
+        assert {"fc-1", "completed", "rs-1"} <= texts
         if scan == "failed":
             return httpx.Response(503, json={"error": "sensitive upstream detail"})
         engine_reply.pop("request")
@@ -98,6 +111,11 @@ async def test_socket_requires_full_scan_and_rebuilds_metadata(
         operation = inspect_websocket_request(
             handler, payload, inherited_sources=[], session_id="gateway"
         )
+        if scan == "immutable":
+            with pytest.raises(GatewayPolicyError) as denied:
+                await operation
+            assert denied.value.code == "permission_denied"
+            return
         if scan != "complete":
             with pytest.raises(InvalidEngineReplyError) as error:
                 await operation

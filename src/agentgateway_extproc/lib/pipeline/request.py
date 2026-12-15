@@ -962,7 +962,7 @@ def _reject_tool_media(value: object) -> None:
 
 
 def _inspection_controls(request: EngineResponsesRequest) -> EngineResponseFunctionOutput | None:
-    """Project metadata and immutable tool strings into the same local segment scan."""
+    """Project metadata and immutable control strings into the same local segment scan."""
     shape = extract_request(request).control_shape()
     metadata = request.metadata or {}
     fixed = dict.fromkeys(metadata)
@@ -984,6 +984,8 @@ def _inspection_controls(request: EngineResponsesRequest) -> EngineResponseFunct
         if key not in {"input", "metadata", "model"}:
             collect(value)
     for item in _dict_list(shape["input"]):
+        collect(item.get("id"))
+        collect(item.get("status"))
         if item.get("type") in {"function_call", "function_call_output"}:
             for field in ("name", "call_id", "arguments", "output"):
                 collect(item.get(field))
