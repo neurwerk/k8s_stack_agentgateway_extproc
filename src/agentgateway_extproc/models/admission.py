@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Annotated, Literal, cast
 
 from google.protobuf.json_format import MessageToDict
@@ -21,6 +22,7 @@ from agentgateway_extproc.models.destination import (
 from agentgateway_extproc.models.exceptions import GatewayPolicyError, TrustedMetadataError
 from agentgateway_extproc.models.immutable import FrozenMap
 
+COPILOT_SUBSCRIPTION = "remote/github/copilot/subscription"
 type Identifier = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")]
 type Permission = Annotated[
     str, Field(min_length=1, max_length=320, pattern=r"^[A-Za-z0-9_./:-]+$")
@@ -30,6 +32,7 @@ type ProfileId = Literal[
     "openai-responses-v1",
     "openai-codex-responses-v1",
     "github-copilot-chat-v1",
+    "github-copilot-messages-v1",
     "github-copilot-responses-v1",
     "github-copilot-inline-v1",
     "anthropic-messages-v1",
@@ -138,12 +141,13 @@ class ModelBinding(AdmissionModel):
     required_permissions: tuple[Permission, ...] = Field(min_length=2, max_length=64)
     content_tracing_enabled: bool
     allowed_reroutes: tuple[ModelId, ...] = Field(default=(), max_length=32)
+    allowed_profiles: tuple[ProfileId, ...] = Field(default=(), max_length=3)
     normalize_stream_created: bool = False
 
-    @field_validator("allowed_reroutes", mode="before")
+    @field_validator("allowed_reroutes", "allowed_profiles", mode="before")
     @classmethod
     def validate_reroutes(cls, value: object) -> object:
-        """Freeze the explicit local routing allowlist."""
+        """Freeze explicit routing allowlists."""
         return _permission_tuple(value)
 
     @field_validator("required_permissions", mode="before")
@@ -277,11 +281,40 @@ class AdmissionEnvelope(AdmissionModel):
             ),
             None,
         )
+        context = self.request_context
+        # An explicit alias owns its grant even if authorization later fails.
+        if model is None and COPILOT_SUBSCRIPTION in self.model_bindings:
+            model = COPILOT_SUBSCRIPTION
         if model is None:
             raise GatewayPolicyError("unknown_model")
         binding = self.model_bindings[model]
+        if binding.allowed_profiles and context.protocol_profile not in binding.allowed_profiles:
+            raise GatewayPolicyError("unsupported_feature")
+        resolved = binding.upstream_model
+        if model == COPILOT_SUBSCRIPTION:
+            if (
+                resolved != model
+                or context.provider_id != "github-copilot"
+                or context.entry_mode != "forward_proxy"
+                or context.provider_credential_source != "override"
+                or context.credential_id is None
+                or context.upstream_authority
+                not in {"api.githubcopilot.com", "api.business.githubcopilot.com"}
+                or context.protocol_profile
+                not in {
+                    "github-copilot-chat-v1",
+                    "github-copilot-responses-v1",
+                    "github-copilot-messages-v1",
+                }
+                or policy.models[model] is not True
+                or binding.content_tracing_enabled
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", requested_model)
+            ):
+                raise GatewayPolicyError("unknown_model")
+            resolved = requested_model
+        elif context.protocol_profile == "github-copilot-messages-v1":
+            raise GatewayPolicyError("unsupported_feature")
         required = set(binding.required_permissions)
-        context = self.request_context
         if context.provider_credential_source == "global":
             required.add(f"provider:{context.provider_id}:global-use")
         if not required <= set(context.permissions):
@@ -290,7 +323,7 @@ class AdmissionEnvelope(AdmissionModel):
             **context.model_dump(),
             destination_id=model,
             requested_model=requested_model,
-            resolved_model=binding.upstream_model,
+            resolved_model=resolved,
             dispatch_binding_id=context.binding_id,
             dispatch_destination_id=model,
             target_credential_mode=context.provider_credential_source,

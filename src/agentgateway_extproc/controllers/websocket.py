@@ -264,6 +264,8 @@ class _Session:
                 f"/ws/{context.policy_revision}/{context.binding_id}"
                 f"/{context.provider_credential_source}"
             )
+            if context.upstream_authority is not None:
+                path += f"/{context.upstream_authority}"
             # The upgrade itself discloses provider credentials, even without a create.
             await self.listener.admission.revalidate(connection)
             async with asyncio.timeout(10):

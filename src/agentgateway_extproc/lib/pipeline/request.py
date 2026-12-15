@@ -26,6 +26,7 @@ from agentgateway_extproc.lib.pipeline.diagnostics import (
     policy_block_message,
     validation_rejection_message,
 )
+from agentgateway_extproc.lib.pipeline.function_tools import immutable_values
 from agentgateway_extproc.lib.pipeline.guard import inject_guard_instruction
 from agentgateway_extproc.lib.pipeline.mcp import (
     McpProtocolError,
@@ -46,6 +47,7 @@ from agentgateway_extproc.lib.pipeline.request_validation import (
 )
 from agentgateway_extproc.lib.request_segments import extract_request
 from agentgateway_extproc.lib.session import make_session_key
+from agentgateway_extproc.models.admission import COPILOT_SUBSCRIPTION
 from agentgateway_extproc.models.destination import ModelDestinationPolicy
 from agentgateway_extproc.models.engine import (
     EngineAttachmentPart,
@@ -217,6 +219,7 @@ async def _inspect_request(
     websocket = session_id is not None
     copilot = handler.admission is not None and is_copilot(handler.admission)
     projection: EngineResponseFunctionOutput | None = None
+    protected: tuple[str, ...] = ()
     string_input = False
     converted = False
     image_locations: dict[tuple[int, int], str] = {}
@@ -562,7 +565,11 @@ async def _inspect_request(
                 '{"error":"Document extraction is incomplete; a visible warning cannot '
                 'be included safely in a structured or tool-enabled response."}',
             )
-        if websocket and isinstance(request, EngineResponsesRequest):
+        if websocket and model_id == COPILOT_SUBSCRIPTION:
+            # The subscription's wire model is client-supplied, just like the lane.
+            controls = {"stream_id": stream_id} if stream_id is not None else {}
+            protected = immutable_values(extract_request(request), controls)
+        elif websocket and isinstance(request, EngineResponsesRequest):
             string_input = isinstance(request.input, str)
             projection = _inspection_controls(request, stream_id, copilot=copilot)
             if projection is not None:
@@ -575,6 +582,7 @@ async def _inspect_request(
         handler.mcp_sources = source_union(
             handler.mcp_sources,
             collect_sources(segment.text for segment in extract_request(request).segments),
+            collect_sources(protected),
         )
         if not handler.mcp_sources and (
             (unchecked_without_documents and not websocket)
@@ -673,6 +681,7 @@ async def _inspect_request(
                     session_key,
                     document=True,
                     stable_placeholders=websocket,
+                    inspection_only=protected,
                     text_pii_observe=handler.text_pii_observe,
                     text_pii_enabled=handler.text_pii_enabled,
                     mcp_sources=handler.mcp_sources,
@@ -701,7 +710,12 @@ async def _inspect_request(
 
                 if copilot_blocked(handler, reply):
                     raise GatewayPolicyError("permission_denied")
-            validate_current_scan(request, reply, text_enabled=handler.text_pii_enabled)
+            validate_current_scan(
+                request,
+                reply,
+                text_enabled=handler.text_pii_enabled,
+                inspection_only=len(protected),
+            )
         validate_request_mutation(request, reply)
         if handler.restore_placeholders:
             validate_reversal(request, reply)
@@ -913,7 +927,7 @@ async def _inspect_request(
 
 
 def validate_current_scan(
-    request: EngineRequest, reply: EngineReply, *, text_enabled: bool
+    request: EngineRequest, reply: EngineReply, *, text_enabled: bool, inspection_only: int = 0
 ) -> None:
     """Require fresh, complete analysis, including source-only policy evaluations."""
     segments = extract_request(request).segments
@@ -922,7 +936,7 @@ def validate_current_scan(
         or reply.analysis.source != "current_request"
         or reply.analysis.cached_decision_applied
         or reply.analysis.scan_performed != text_enabled
-        or (text_enabled and reply.analysis.text_leaf_count != len(segments))
+        or (text_enabled and reply.analysis.text_leaf_count != len(segments) + inspection_only)
         or (
             any(row.transformed_count for row in reply.report.rows if row.entity_type != "FACE")
             and reply.request is not None

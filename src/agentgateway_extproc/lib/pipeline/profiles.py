@@ -38,6 +38,7 @@ _PROFILES = {
     "anthropic-messages-v1": ModelProfile("anthropic", "/v1/messages", frozenset({"x-api-key"})),
     "google-generate-content-v1": ModelProfile("google", "", frozenset({"x-goog-api-key"})),
     "github-copilot-chat-v1": ModelProfile("chat", "/chat/completions"),
+    "github-copilot-messages-v1": ModelProfile("anthropic", "/v1/messages"),
     "github-copilot-responses-v1": ModelProfile("responses", "/responses"),
     "github-copilot-inline-v1": ModelProfile("completion", ""),
 }
@@ -202,7 +203,9 @@ def request_headers(  # noqa: C901
         if admission.resolve_model(model).resolved_model != model:
             raise GatewayPolicyError("unknown_model")
     if profile.request_kind == "anthropic" and (
-        headers.get("anthropic-version") != "2023-06-01" or "anthropic-beta" in names
+        headers.get("anthropic-version", "2023-06-01" if is_copilot(admission) else None)
+        != "2023-06-01"
+        or (not is_copilot(admission) and "anthropic-beta" in names)
     ):
         raise GatewayPolicyError("unsupported_feature")
     source = admission.request_context.provider_credential_source
@@ -249,13 +252,20 @@ def request_headers(  # noqa: C901
     return headers, removed
 
 
-_IDE_VERSION = r"[0-9]{1,10}(?:\.[0-9]{1,10}){1,3}(?:-(?:insider|pre|rc)(?:\.[0-9]{1,10})?)?"
+_IDE_VERSION = r"[0-9]{1,10}(?:\.[0-9]{1,10}){1,3}"
+_CHANNEL = r"-(?:insider|pre|rc)(?:\.[0-9]{1,10})?"
 _COPILOT_CLIENT_HEADERS = {
+    "anthropic-version": r"2023-06-01",
     "accept": r"(?:application/json|text/event-stream|\*/\*)",
-    "editor-version": rf"vscode(?:-insiders)?/{_IDE_VERSION}",
-    "editor-plugin-version": rf"copilot(?:-chat)?/{_IDE_VERSION}",
-    "copilot-language-server-version": _IDE_VERSION,
-    "copilot-integration-id": r"vscode-chat",
+    "editor-version": (
+        rf"(?i)(?:vscode(?:-insiders)?|visualstudio|vs)/{_IDE_VERSION}"
+        rf"(?:{_CHANNEL}|\+[0-9]{{1,10}}\.[0-9]{{1,10}})?"
+    ),
+    "editor-plugin-version": (
+        rf"(?i)copilot(?:-chat)?/{_IDE_VERSION}(?:{_CHANNEL}|\+[a-f0-9]{{7,40}})?"
+    ),
+    "copilot-language-server-version": rf"{_IDE_VERSION}(?:{_CHANNEL})?",
+    "copilot-integration-id": r"(?:vscode|vs|visualstudio)-chat",
     "openai-organization": r"github-copilot",
     "openai-intent": r"copilot-(?:ghost|panel)|conversation-(?:panel|inline|agent)",
     "x-interaction-type": r"conversation-(?:panel|inline|agent|background|subagent)",

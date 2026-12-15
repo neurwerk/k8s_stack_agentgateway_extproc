@@ -15,9 +15,11 @@ CALL_ID = re.compile(r"call_[A-Za-z0-9]{1,64}")
 MAX_ARGUMENT_CHARS = 65536
 
 
-def separate_cache_breakpoints(payload: dict[str, object]) -> tuple[dict[str, object], list[int]]:
+def separate_cache_breakpoints(
+    payload: dict[str, object], *, field: str = "messages"
+) -> tuple[dict[str, object], list[int]]:
     """Keep only positions of the pinned serializer's fixed ephemeral cache marker."""
-    messages = payload.get("messages")
+    messages = payload.get(field)
     if not isinstance(messages, list):
         raise GatewayPolicyError("unsupported_feature")
     projected = []
@@ -31,7 +33,7 @@ def separate_cache_breakpoints(payload: dict[str, object]) -> tuple[dict[str, ob
                 raise GatewayPolicyError("unsupported_feature")
             positions.append(index)
         projected.append(message)
-    return payload | {"messages": projected}, positions
+    return payload | {field: projected}, positions
 
 
 def diagnostic_arguments(encoded: object) -> dict[str, list[str]]:
@@ -100,7 +102,7 @@ def _historical_call(message: EngineMessage) -> str:
     return call.id
 
 
-def diagnostic_conversation(payload: dict[str, object]) -> EngineChatRequest:
+def diagnostic_conversation(payload: dict[str, object]) -> tuple[EngineChatRequest, str | None]:
     """Admit one advertised tool and at most one adjacent, linked call/result pair."""
     fields = {"model", "tools", "messages", "stream", "n", "temperature", "top_p", "max_tokens"}
     request = EngineChatRequest.model_validate(payload)
@@ -133,19 +135,4 @@ def diagnostic_conversation(payload: dict[str, object]) -> EngineChatRequest:
             raise GatewayPolicyError("unsupported_feature")
     if pending is not None:
         raise GatewayPolicyError("unsupported_feature")
-    if call_id is not None:
-        # IDs are excluded by the shared extractor. Inspect the single shared value
-        # as text too, and deny if it would need changing rather than break linkage.
-        request.messages.append(EngineMessage(role="user", content=call_id))
-    return request
-
-
-def verify_call_linkage(request: EngineChatRequest) -> str | None:
-    """Remove the inspection-only ID segment; an ID requiring protection cannot dispatch."""
-    for message in request.messages:
-        if message.role == "tool":
-            call_id = message.tool_call_id
-            if request.messages.pop().content != call_id:
-                raise GatewayPolicyError("permission_denied")
-            return call_id
-    return None
+    return request, call_id

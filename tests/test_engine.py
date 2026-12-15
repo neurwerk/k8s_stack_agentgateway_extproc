@@ -346,6 +346,19 @@ async def test_segment_reply_requires_exact_identity_sequence(engine_reply, segm
         )
 
 
+@pytest.mark.parametrize("ids", [[], ["i0"], ["i1", "i0"], ["i0", "i0"]])
+async def test_inspection_only_segments_require_a_complete_ordered_echo(engine_reply, ids):
+    wire = segment_reply(engine_reply)
+    assert isinstance(wire["segments"], list)
+    wire["segments"].extend({"id": key, "text": "fixed"} for key in ids)
+    with pytest.raises(InvalidEngineReplyError):
+        await _client_returning(200, json.dumps(wire).encode()).analyze_request(
+            parse_request({"model": "test", "input": "Jane Doe"}),
+            "a" * 64,
+            inspection_only=("fixed", "fixed"),
+        )
+
+
 @pytest.mark.parametrize(
     "case",
     [

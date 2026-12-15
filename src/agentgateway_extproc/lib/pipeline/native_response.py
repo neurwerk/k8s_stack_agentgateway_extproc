@@ -18,6 +18,8 @@ from pydantic import Field, TypeAdapter
 
 from agentgateway_extproc.lib.json_limits import strict_json_loads
 from agentgateway_extproc.lib.masking.reversal import PlaceholderStreamRewriter
+from agentgateway_extproc.lib.pipeline.copilot_tools import MAX_ARGUMENT_CHARS
+from agentgateway_extproc.lib.pipeline.function_tools import Parameter, restored_input
 from agentgateway_extproc.lib.pipeline.guard import GuardStreamStripper
 from agentgateway_extproc.lib.pipeline.sse import SseDecoder, SseEvent
 from agentgateway_extproc.models.exceptions import InvalidReversalError
@@ -346,6 +348,12 @@ class NativeSseProcessor:
         self.blocks: dict[int, str] = {}
         self.seen_blocks: set[int] = set()
         self.inputs: dict[int, list[str]] = {}
+        self.tool_schemas: dict[int, Parameter] = {}
+        self.held: list[str] = []
+        self.tool_chars = 0
+        self.thinking = False
+        self.skipped = 0
+        self.trailing_done = False
         self.rewriters: dict[tuple[int, int], PlaceholderStreamRewriter] = {}
         self.guards: dict[tuple[int, int], GuardStreamStripper] = {}
         self.candidates: set[int] = set()
@@ -358,24 +366,149 @@ class NativeSseProcessor:
         for event in self.decoder.feed(text, final=final):
             if not event.data:
                 # Comments are transport keepalives, never forward opaque diagnostic values.
+                if self.handler.function_tools and any(name for name, _ in event.lines):
+                    raise InvalidReversalError("empty Copilot event")
                 continue
             if (
                 any(name not in {"event", "data"} for name, _ in event.lines)
                 or sum(name == "event" for name, _ in event.lines) > 1
             ):
                 raise InvalidReversalError("unsupported native SSE metadata")
-            raw = strict_json_loads(event.data)
             if self.handler.response_api_kind == "anthropic":
-                output.extend(self._anthropic(event, raw))
+                output.extend(self._messages_event(event))
             else:
-                output.extend(self._google(event, raw))
+                output.extend(self._google(event, strict_json_loads(event.data)))
         if final:
             if self.handler.response_api_kind == "anthropic":
                 if not self.terminal:
                     raise InvalidReversalError("incomplete native stream")
+                output.extend(self.held)
+                self.held.clear()
             elif not (self.terminal or (self.candidates and self.candidates == self.finished)):
                 raise InvalidReversalError("incomplete native stream")
         return "".join(output)
+
+    def _messages_event(self, event: SseEvent) -> list[str]:
+        if self.handler.function_tools and event.data == "[DONE]":
+            if event.lines != [("data", "[DONE]")] or not self.terminal or self.trailing_done:
+                raise InvalidReversalError("invalid Copilot terminal")
+            self.trailing_done = True
+            return []
+        raw = strict_json_loads(event.data)
+        if self.handler.function_tools and not self._copilot_event(event, raw):
+            return []
+        rendered = self._anthropic(event, raw)
+        if not self.tool_schemas:
+            return rendered
+        if len(self.held) + len(rendered) > 512:
+            raise InvalidReversalError("too many pending tool events")
+        self.held.extend(rendered)
+        return []
+
+    def _copilot_event(self, event: SseEvent, raw: object) -> bool:
+        """Normalize the reviewed Copilot envelope before native field and lifecycle checks."""
+        if not isinstance(raw, dict) or raw.get("type") != event.event or self.terminal:
+            raise InvalidReversalError
+        kind = event.event
+        if kind.startswith("content_block_"):
+            return self._copilot_block(kind, raw)
+        if self.thinking and kind != "ping":
+            raise InvalidReversalError
+        if kind == "message_start":
+            message = raw.get("message")
+            if not isinstance(message, dict):
+                raise InvalidReversalError
+            self._copilot_start(message)
+            self._strip_metadata(message, AnthropicUsage)
+        if kind in {"message_start", "message_delta", "message_stop"}:
+            self._strip_metadata(raw, DeltaUsage)
+        if kind == "message_delta" and isinstance(delta := raw.get("delta"), dict):
+            delta.pop("stop_details", None)
+        return True
+
+    @staticmethod
+    def _strip_metadata(
+        data: dict[str, Any], usage_type: type[AnthropicUsage | DeltaUsage]
+    ) -> None:
+        for key in (
+            "copilot_usage",
+            "copilot_annotations",
+            "request_id",
+            "container",
+            "context_management",
+            "model_context_window",
+            "stop_details",
+            "metadata",
+            "service_tier",
+        ):
+            data.pop(key, None)
+        if isinstance(usage := data.get("usage"), dict):
+            data["usage"] = {k: v for k, v in usage.items() if k in usage_type.model_fields}
+
+    def _copilot_start(self, message: dict[str, Any]) -> None:
+        context = self.handler.request_context
+        if context is None:
+            raise InvalidReversalError
+        requested = context.resolved_model
+        if (requested, message.get("model")) == ("claude-sonnet-5.5", "claude-sonnet-5-5"):
+            message["model"] = requested
+        if message.get("model") != requested:
+            raise InvalidReversalError
+        message.setdefault("stop_reason", None)
+        message.setdefault("content", [])
+        for key in message.keys() - AnthropicResponse.model_fields.keys():
+            if message[key] is None:
+                del message[key]
+
+    def _copilot_block(self, kind: str, raw: dict[str, Any]) -> bool:
+        """Omit only well-ordered leading thinking blocks, then renumber visible blocks."""
+        index = raw.get("index")
+        if (
+            not self.started
+            or self.message_delta
+            or type(index) is not int
+            or not 0 <= index <= 255
+        ):
+            raise InvalidReversalError
+        if self.thinking:
+            if index != self.skipped:
+                raise InvalidReversalError
+            if kind == "content_block_stop" and raw.keys() == {"type", "index"}:
+                self.thinking = False
+                self.skipped += 1
+            elif (
+                kind == "content_block_delta"
+                and raw.keys() == {"type", "index", "delta"}
+                and isinstance(delta := raw.get("delta"), dict)
+            ):
+                key = {"thinking_delta": "thinking", "signature_delta": "signature"}.get(
+                    delta.get("type")
+                )
+                if not key or delta.keys() != {"type", key} or not isinstance(delta[key], str):
+                    raise InvalidReversalError
+            else:
+                raise InvalidReversalError
+            return False
+        block = raw.get("content_block")
+        if (
+            kind == "content_block_start"
+            and isinstance(block, dict)
+            and block.get("type") == "thinking"
+        ):
+            if (
+                raw.keys() != {"type", "index", "content_block"}
+                or self.seen_blocks
+                or index != self.skipped
+                or block.keys() - {"type", "thinking", "signature"}
+                or not all(isinstance(value, str) for value in block.values())
+            ):
+                raise InvalidReversalError
+            self.thinking = True
+            return False
+        raw["index"] = index - self.skipped
+        if kind == "content_block_start" and (self.blocks or raw["index"] != len(self.seen_blocks)):
+            raise InvalidReversalError
+        return True
 
     def _text(self, key: tuple[int, int], value: str, *, final: bool = False) -> str:
         from agentgateway_extproc.lib.pipeline.response import _record
@@ -430,6 +563,10 @@ class NativeSseProcessor:
                 if parsed.content_block.input:
                     raise InvalidReversalError("streamed tool input must start empty")
                 _control(block)
+                if tools := self.handler.function_tools:
+                    self.tool_schemas[parsed.index] = tools.response(
+                        parsed.content_block.id, parsed.content_block.name
+                    )
                 self.inputs[parsed.index] = []
         elif isinstance(parsed, BlockDelta):
             expected = "text" if isinstance(parsed.delta, TextDelta) else "tool_use"
@@ -438,6 +575,10 @@ class NativeSseProcessor:
             if isinstance(parsed.delta, TextDelta):
                 data["delta"]["text"] = self._text((parsed.index, 0), parsed.delta.text)
             else:
+                if self.handler.function_tools:
+                    self.tool_chars += len(parsed.delta.partial_json)
+                    if self.tool_chars > MAX_ARGUMENT_CHARS:
+                        raise InvalidReversalError("tool input exceeds argument budget")
                 self.inputs[parsed.index].append(parsed.delta.partial_json)
                 return []
         elif isinstance(parsed, BlockStop):
@@ -461,20 +602,29 @@ class NativeSseProcessor:
                 value = strict_json_loads("".join(self.inputs.pop(parsed.index)) or "{}")
                 if not isinstance(value, dict):
                     raise InvalidReversalError("tool input must be an object")
-                restored = _restore_values(self.handler, value)
+                encoded = (
+                    restored_input(self.handler, self.tool_schemas[parsed.index], value)
+                    if self.handler.function_tools
+                    else _dump(_restore_values(self.handler, value))
+                )
                 extra.append(
                     _event(
                         "content_block_delta",
                         {
                             "type": "content_block_delta",
                             "index": parsed.index,
-                            "delta": {"type": "input_json_delta", "partial_json": _dump(restored)},
+                            "delta": {"type": "input_json_delta", "partial_json": encoded},
                         },
                     )
                 )
         elif isinstance(parsed, MessageDelta):
             if self.blocks or self.message_delta:
                 raise InvalidReversalError("native message completed with open blocks")
+            if self.handler.function_tools and (
+                (parsed.delta.stop_reason == "tool_use") != bool(self.tool_schemas)
+                or (self.handler.function_tools.required and not self.tool_schemas)
+            ):
+                raise InvalidReversalError("tool completion does not match calls")
             self.message_delta = True
             _control(data)
         elif isinstance(parsed, MessageStop):

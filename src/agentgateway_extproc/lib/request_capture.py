@@ -11,6 +11,7 @@ from pathlib import Path
 import aiohttp
 
 from agentgateway_extproc.lib.http import create_session
+from agentgateway_extproc.lib.json_limits import strict_json_loads
 from agentgateway_extproc.models.admission import AdmissionEnvelope
 
 _TLS = Path("/var/run/request-capture/tls")
@@ -53,7 +54,7 @@ def _mask(value: object, encoded_depth: int = 0) -> tuple[object, bool]:
         if encoded_depth >= 4:
             return "[masked]", True
         try:
-            inner = json.loads(value, object_pairs_hook=_unique)
+            inner = strict_json_loads(value)
         except ValueError:
             return "[masked]", True
         masked, changed = _mask(inner, encoded_depth + 1)
@@ -65,13 +66,6 @@ def _mask(value: object, encoded_depth: int = 0) -> tuple[object, bool]:
     return value, False
 
 
-def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError
-    return result
-
-
 def _body(data: bytes, complete: bool) -> dict[str, object]:
     if not complete:
         return {"body_state": "incomplete"}
@@ -80,7 +74,7 @@ def _body(data: bytes, complete: bool) -> dict[str, object]:
     if len(data) > _LIMIT:
         return {"body_state": "size-limit", "size": len(data)}
     try:
-        value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
+        value = strict_json_loads(data)
         masked, changed = _mask(value)
         if changed:
             return {"body_state": "masked", "body": masked}

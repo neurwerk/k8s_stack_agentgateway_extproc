@@ -43,6 +43,7 @@ from agentgateway_extproc.lib.pipeline.request import immediate_response
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
 from agentgateway_extproc.lib.rejections import annotate_rejection, log_limit_rejection
 from agentgateway_extproc.metrics import active_streams, errors_total, response_failures_total
+from agentgateway_extproc.models.admission import COPILOT_SUBSCRIPTION
 from agentgateway_extproc.models.exceptions import (
     ContextForgeAccountRequiredError,
     EnginePolicyError,
@@ -353,6 +354,15 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
         if handler.admission is not None:
             error_body = json.loads(response.immediate_response.body).get("error", {})
             admission = handler.admission.request_context
+            context = handler.request_context
+            model = "unresolved"
+            if context is not None:
+                # Subscription wire models are caller input, potentially not yet inspected.
+                model = (
+                    COPILOT_SUBSCRIPTION
+                    if context.destination_id == COPILOT_SUBSCRIPTION
+                    else context.resolved_model
+                )
             _logger.warning(
                 "gateway rejection request_id=%s binding_id=%s provider_id=%s profile=%s "
                 "model=%s phase=%s http.status=%d reason=%s param=%s",
@@ -360,7 +370,7 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
                 admission.binding_id,
                 admission.provider_id or "none",
                 admission.protocol_profile,
-                handler.request_context.resolved_model if handler.request_context else "unresolved",
+                model,
                 "provider_response" if handler.response_started else "request_admission",
                 status,
                 code,
