@@ -157,7 +157,7 @@ def _provider_headers(request: web.Request, context: AdmissionContext) -> dict[s
     headers = _authorization(request, context)
     if context.protocol_profile == "github-copilot-responses-v1":
         for name, pattern in _COPILOT_CLIENT_HEADERS.items():
-            if name in {"accept", "x-request-id"}:
+            if name in {"accept", "anthropic-version", "x-request-id"}:
                 continue
             value = request.headers.get(name)
             if value is not None and re.fullmatch(pattern, value):
@@ -254,7 +254,12 @@ class WebSocketAdmission:
             catalog, digest = await asyncio.to_thread(self._catalog)
             if catalog.policy_revision != context.policy_revision:
                 raise GatewayPolicyError("permission_denied")
-            binding = catalog.bindings[context.binding_id]
+            key = context.binding_id
+            if context.protocol_profile == "github-copilot-responses-v1":
+                if context.upstream_authority is None:
+                    raise GatewayPolicyError("permission_denied")
+                key = f"{key}:{context.upstream_authority}"
+            binding = catalog.bindings[key]
             envelope = _envelope(context, binding, request.raw_path)
         except (KeyError, TypeError, ValueError):
             raise GatewayPolicyError("permission_denied") from None

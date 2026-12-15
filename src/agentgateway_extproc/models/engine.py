@@ -276,6 +276,9 @@ class EngineReply(EngineModel):
     analysis: AnalysisMetadata
     notices: Notices
     report: PIIReport
+    overlap_covered: dict[str, Annotated[int, Field(ge=1, le=10_000_000)]] = Field(
+        default_factory=dict, max_length=64
+    )
     visual_findings: VisualFindings | None = None
     safety_rule: str | None = Field(default=None, max_length=128)
     reversal: dict[

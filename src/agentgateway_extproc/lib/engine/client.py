@@ -142,6 +142,7 @@ class EngineClient:
         *,
         document: bool = False,
         stable_placeholders: bool = False,
+        inspection_only: tuple[str, ...] = (),
         text_pii_enabled: bool = True,
         text_pii_observe: bool = False,
         visual_findings: VisualFindings | None = None,
@@ -154,12 +155,14 @@ class EngineClient:
         outcome = "error"
         correlation_id = _correlation_id(correlation_id)
         extracted = extract_request(request)
+        # Structural values participate in this same scan, but cannot be rewritten.
+        protected = [TextSegment(id=f"i{i}", text=text) for i, text in enumerate(inspection_only)]
         sources = _request_sources(mcp_sources, extracted.request_kind)
         wire: dict[str, object] = {
             "api_version": "v2",
             "request_kind": extracted.request_kind,
             "scope": "request" if document else "session",
-            "segments": [segment.model_dump() for segment in extracted.segments],
+            "segments": [segment.model_dump() for segment in (*extracted.segments, *protected)],
             "text_pii_enabled": text_pii_enabled,
             "attachments_present": extracted.attachments_present,
         }
@@ -182,7 +185,11 @@ class EngineClient:
                     "POST",
                     f"{self._settings.base_url.rstrip('/')}/v2/adapter/analyze-segments",
                     json=wire,
-                    headers={"x-pii-session-key": session_key, "x-correlation-id": correlation_id},
+                    headers={
+                        "x-pii-session-key": session_key,
+                        "x-correlation-id": correlation_id,
+                        "x-pii-overlap-coverage": "counts",
+                    },
                     allow_redirects=False,
                 ) as response,
             ):
@@ -191,7 +198,7 @@ class EngineClient:
                 raise _parse_engine_error(response.status, content, correlation_id=correlation_id)
             try:
                 payload = _parse_reply_json(content)
-                reply = _rebuild_reply(payload, extracted, sources, text_pii_enabled)
+                reply = _rebuild_reply(payload, extracted, sources, text_pii_enabled, protected)
                 if text_pii_observe:
                     _validate_observe_reply(reply, request, sources, len(extracted.segments))
                 _validate_visual_reply(reply, request, visual_findings, text_pii_enabled)
@@ -254,7 +261,11 @@ def _request_sources(sources: list[str] | None, kind: str) -> list[str]:
 
 
 def _rebuild_reply(
-    payload: object, extracted: ExtractedRequest, sources: list[str], text_pii_enabled: bool
+    payload: object,
+    extracted: ExtractedRequest,
+    sources: list[str],
+    text_pii_enabled: bool,
+    protected: list[TextSegment],
 ) -> EngineReply:
     """Validate the v2 shape and preserve every local provider control."""
     if not isinstance(payload, dict) or payload.get("api_version") != "v2" or "request" in payload:
@@ -267,9 +278,13 @@ def _rebuild_reply(
     else:
         if not isinstance(segments, list):
             raise InvalidEngineReplyError
-        rebuilt = extracted.rebuild(
-            [TextSegment.model_validate(segment, strict=True) for segment in segments]
-        )
+        returned = [TextSegment.model_validate(segment, strict=True) for segment in segments]
+        count = len(extracted.segments)
+        if [part.id for part in returned[count:]] != [part.id for part in protected]:
+            raise InvalidEngineReplyError
+        if returned[count:] != protected:
+            raise GatewayPolicyError("permission_denied")
+        rebuilt = extracted.rebuild(returned[:count])
     # The request-bearing object is an internal pipeline convenience only.
     reply = EngineReply.model_validate(
         {**payload, "api_version": "v1", "request": rebuilt},

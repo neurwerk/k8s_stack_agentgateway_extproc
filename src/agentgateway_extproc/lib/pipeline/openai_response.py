@@ -71,9 +71,11 @@ def _public_error(code: str | None) -> dict[str, str]:
     return {"type": "server_error", "code": "server_error", "message": "Provider request failed."}
 
 
-def _arguments(value: str) -> None:
-    if not isinstance(strict_json_loads(value), dict):
+def _arguments(value: str) -> object:
+    parsed = strict_json_loads(value)
+    if not isinstance(parsed, dict):
         raise InvalidReversalError("function arguments must be a complete JSON object")
+    return parsed
 
 
 def _complete_item(item: OutputItem) -> None:
@@ -135,7 +137,7 @@ class _Arguments:
             raise InvalidReversalError("function arguments continued after completion")
         self.fragments.append(value)
 
-    def finish(self, snapshot: str | None = None, *, validate: bool = True) -> None:
+    def finish(self, snapshot: str | None = None, *, validate: bool = True) -> object:
         if self.digest is not None:
             raise InvalidReversalError("duplicate function argument completion")
         value = "".join(self.fragments)
@@ -143,10 +145,10 @@ class _Arguments:
             if self.fragments and value != snapshot:
                 raise InvalidReversalError("function argument snapshot disagrees")
             value = snapshot
-        if validate:
-            _arguments(value)
+        parsed = _arguments(value) if validate else None
         self.digest = sha256(value.encode()).digest()
         self.fragments.clear()
+        return parsed
 
     def check(self, value: str) -> None:
         if self.digest is None or self.digest != sha256(value.encode()).digest():
@@ -158,6 +160,7 @@ class _ChatTool:
     id: str
     name: str
     arguments: _Arguments = field(default_factory=_Arguments)
+    completed: object = None
 
 
 @dataclass
@@ -241,6 +244,7 @@ class OpenAIStreamValidator:
         openrouter: bool = False,
         ovh_deepseek: bool = False,
         local_created_drift: bool = False,
+        retain_chat_arguments: bool = False,
         max_tool_calls: int = 32,
     ) -> None:
         """Keep only stream-local identities, hashes and incomplete tool arguments."""
@@ -248,6 +252,7 @@ class OpenAIStreamValidator:
         self.openrouter = openrouter
         self.ovh_deepseek = ovh_deepseek
         self.local_created_drift = local_created_drift
+        self.retain_chat_arguments = retain_chat_arguments
         self.max_tool_calls = max_tool_calls
         self._tool_call_count = 0
         self._router_usage_seen = False
@@ -396,7 +401,8 @@ class OpenAIStreamValidator:
                 if choice.finish_reason == "tool_calls" and not calls:
                     raise InvalidReversalError("tool completion has no calls")
                 for call in calls:
-                    call.arguments.finish()
+                    value = call.arguments.finish()
+                    call.completed = value if self.retain_chat_arguments else None
                 self.finished_choices.add(choice.index)
                 self._finish_reasons[choice.index] = choice.finish_reason
         self._record_router_usage(chunk)

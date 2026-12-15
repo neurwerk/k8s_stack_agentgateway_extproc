@@ -29,6 +29,7 @@ from agentgateway_extproc.lib.pipeline.ovh_chat import is_ovh_deepseek
 from agentgateway_extproc.lib.pipeline.reasoning import response_receipts
 from agentgateway_extproc.lib.pipeline.sse import SseDecoder, SseEvent
 from agentgateway_extproc.metrics import invalid_placeholder_total
+from agentgateway_extproc.models.admission import COPILOT_SUBSCRIPTION
 from agentgateway_extproc.models.destination import ModelDestinationPolicy
 from agentgateway_extproc.models.exceptions import InvalidReversalError
 from agentgateway_extproc.models.types import RESERVED_PLACEHOLDER_PREFIX_RE
@@ -409,6 +410,17 @@ def _validate_profile_response(handler: StreamHandler, payload: Any) -> None:
     validate_json_response(
         handler.response_api_kind, payload, max_tool_calls=handler.max_tool_calls_per_response
     )
+    _check_subscription_model(handler, payload["model"])
+
+
+def _check_subscription_model(handler: StreamHandler, model: str) -> None:
+    context = handler.request_context
+    if (
+        context is not None
+        and context.destination_id == COPILOT_SUBSCRIPTION
+        and model != context.resolved_model
+    ):
+        raise InvalidReversalError("unexpected subscription response model")
 
 
 def _reverse_human_json_text(handler: StreamHandler, payload: Any) -> None:
@@ -648,6 +660,8 @@ class _ResponseStream:
             self._handler.failed_response = {"event": event.event, "data": payload}
         if self._profile is not None:
             self._profile.accept(event, payload)
+            if self._profile.identity is not None:
+                _check_subscription_model(self._handler, self._profile.identity[1])
             if (
                 self._profile.local_created_drift
                 and self._profile.identity is not None

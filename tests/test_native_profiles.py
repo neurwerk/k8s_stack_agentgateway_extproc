@@ -20,8 +20,10 @@ from agentgateway_extproc.lib.pipeline.request import inspect_websocket_request
 from agentgateway_extproc.lib.pipeline.response import WebSocketResponseProcessor
 from agentgateway_extproc.lib.pipeline.sse import SseDecoder
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
+from agentgateway_extproc.models.admission import COPILOT_SUBSCRIPTION
 from agentgateway_extproc.models.exceptions import (
     GatewayPolicyError,
+    InvalidEngineReplyError,
     InvalidReversalError,
     TrustedMetadataError,
 )
@@ -75,7 +77,9 @@ async def native_engine(engine_reply):
     def analyze(request):
         wire = json.loads(request.content)
         calls.append(wire)
-        assert wire["api_version"] == "v2" and wire["request_kind"] == "chat"
+        kind = "responses" if wire.get("stable_placeholders") else "chat"
+        assert wire["api_version"] == "v2" and wire["request_kind"] == kind
+        assert request.headers["x-pii-overlap-coverage"] == "counts"
         assert "model" not in wire and "messages" not in wire and "contents" not in wire
         assert CREDENTIAL not in str(request.headers) + request.content.decode()
         segments = wire["segments"]
@@ -91,7 +95,10 @@ async def native_engine(engine_reply):
                 for segment in segments
             ],
         )
-        reply["entity_counts"] = {"PERSON": count}
+        reply["entity_counts"] = {
+            "PERSON": count,
+            **{row["entity_type"]: row["detected_count"] for row in reply["report"]["rows"][1:]},
+        }
         reply["analysis"]["text_leaf_count"] = len(segments)
         reply["report"]["rows"][0].update(
             detected_count=count, transformed_count=count, unique_transformed_count=1
@@ -730,6 +737,7 @@ def copilot_route(kind):
         ":path": {
             "inline": "/v1/engines/provider-chat/completions",
             "chat": "/chat/completions",
+            "messages": "/v1/messages",
             "responses": "/responses",
         }[kind],
         "authorization": "Bearer tid=synthetic;exp=123:signature",
@@ -782,9 +790,9 @@ async def test_copilot_get_errors_scans_each_native_source(source, diagnostic_tu
         *(m["content"] for m in payload["messages"][:3]),
         *arguments["filePaths"],
         payload["messages"][3]["content"],
-        call["id"],
         function["description"],
         paths["description"],
+        call["id"],
     ]
     assert sum("Jane Doe" in s for s in submitted) == 1
     wire = json.loads(result.request_body.response.body_mutation.body)
@@ -865,6 +873,307 @@ def diagnostic_chunk(delta, finish=None, *, include_metadata=False, model="gpt-4
         chunk["system_fingerprint"] = "fp_1234"
         chunk["choices"][0]["logprobs"] = None
     return b"data: " + encoded(chunk) + b"\n\n"
+
+
+def subscription_turn(kind):
+    admission, headers = copilot_route(kind)
+    admission = json.loads(json.dumps(admission).replace("example-chat", COPILOT_SUBSCRIPTION))
+    admission["model_bindings"][COPILOT_SUBSCRIPTION]["upstream_model"] = COPILOT_SUBSCRIPTION
+    if kind == "responses":
+        payload = {"model": "provider-chat", "input": "Jane Doe", "store": False}
+    elif kind == "messages":
+        payload = json.loads((FIXTURES / "anthropic-request.json").read_text())
+        payload.update(
+            model="claude-sonnet-5.5",
+            temperature=0.4,
+            thinking={
+                "type": "adaptive",
+                "display": "summarized",
+                "extraFlag": True,
+                "extraChoice": "medium",
+                "settings": {"summary": "auto", "details": {"limit": 4096}},
+            },
+            stop_sequences=["stop_here"],
+        )
+        payload["tools"][0]["input_schema"]["properties"].update(
+            count={"type": "integer"}, quoted={"type": "string"}
+        )
+    else:
+        payload = json.loads((FIXTURES / "copilot-get-errors-request.json").read_text())
+        definition = payload["tools"][0]["function"]
+        definition["name"] = "inspect_files"
+        definition["parameters"]["properties"]["limit"] = {
+            "anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}],
+            "default": 43,
+        }
+        payload["tools"][0]["copilot_cache_control"] = {"type": "ephemeral"}
+        payload["messages"][2]["tool_calls"][0]["function"] = {
+            "name": definition["name"],
+            "arguments": r'{"filePaths":["Jane\u0020Doe"],"limit":47}',
+        }
+        payload["messages"][3]["content"] = "result: Jane Doe"
+    return admission, headers, payload
+
+
+async def start_subscription(turn, client):
+    admission, headers, payload = turn
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    result = await handler.handle(body_request(encoded(payload), policy=admission))
+    assert result is not None and result.HasField("request_body")
+    wire = json.loads(result.request_body.response.body_mutation.body)
+    assert wire["model"] == COPILOT_SUBSCRIPTION and "Jane Doe" not in str(wire)
+    await handler.handle(response_headers("text/event-stream", policy=admission))
+    return handler, wire
+
+
+async def stream_part(handler, admission, frame, *, final=False):
+    reply = await handler.handle(response_body(frame, end_of_stream=final, policy=admission))
+    return reply.response_body.response.body_mutation.streamed_response.body if reply else b""
+
+
+async def test_subscription_tool_round_trip_with_usage_and_delayed_release(native_engine):
+    client, calls = native_engine
+    turn = subscription_turn("chat")
+    admission, _, payload = turn
+    handler, wire = await start_subscription(turn, client)
+    assert wire["tools"][0]["copilot_cache_control"] == {"type": "ephemeral"}
+    assert REVERSIBLE_TOKEN in wire["messages"][-1]["content"]
+    inspected = {s["text"] for s in calls[0]["segments"]}
+    assert {
+        "inspect_files",
+        "limit",
+        "43",
+        "47",
+        payload["messages"][-1]["tool_call_id"],
+    } <= inspected
+    assert calls[0]["destination_model"] == COPILOT_SUBSCRIPTION
+    arguments = json.dumps({"filePaths": [REVERSIBLE_TOKEN], "limit": 1})
+    tool = {
+        "index": 3,
+        "id": "call_new",
+        "type": "function",
+        "function": {"name": "inspect_files", "arguments": arguments[:22]},
+    }
+    assert b"before" in await stream_part(
+        handler, admission, diagnostic_chunk({"content": "before"})
+    )
+    usage = {
+        "id": "chatcmpl-synthetic",
+        "model": payload["model"],
+        "created": 1235,
+        "choices": [],
+        "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+    }
+    # Some providers repeat the identity; clients may concatenate every fragment.
+    continuation = tool | {"function": tool["function"] | {"arguments": arguments[22:]}}
+    pending = (
+        diagnostic_chunk({"tool_calls": [tool]})
+        + diagnostic_chunk({"tool_calls": [continuation]}, "tool_calls")
+        + b"data: "
+        + encoded(usage)
+        + b"\n\ndata: [DONE]\n\n"
+    )
+    assert not await stream_part(handler, admission, pending)
+    released = await stream_part(handler, admission, b"", final=True)
+    events = SseDecoder().feed(released.decode(), final=True)
+    assert events[-1].data == "[DONE]" and json.loads(events[-2].data)["usage"] == usage["usage"]
+    deltas = [json.loads(e.data)["choices"][0]["delta"]["tool_calls"][0] for e in events[:-2]]
+    assert [t["index"] for t in deltas] == [0, 0]
+    call_id = "".join(t.get("id", "") for t in deltas)
+    name = "".join(t["function"].get("name", "") for t in deltas)
+    assert (call_id, name) == ("call_new", "inspect_files")
+    restored = "".join(t["function"]["arguments"] for t in deltas)
+    assert json.loads(restored) == {"filePaths": ["Jane Doe"], "limit": 1}
+    payload["messages"].extend(
+        [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": deltas[0]["type"],
+                        "function": {"name": name, "arguments": restored},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": call_id, "content": "found Jane Doe"},
+        ]
+    )
+    _, follow_up = await start_subscription(turn, client)
+    assert len(calls) == 2 and follow_up["messages"][-1]["content"] == "found " + REVERSIBLE_TOKEN
+
+
+@pytest.mark.parametrize(
+    "failure", ["schema", "name", "repeated_id", "finish", "truncated", "trailing"]
+)
+async def test_subscription_chat_never_releases_unverified_calls(failure, native_engine):
+    turn = subscription_turn("chat")
+    admission, _, payload = turn
+    handler, _ = await start_subscription(turn, native_engine[0])
+    tool = {
+        "index": 0,
+        "id": payload["messages"][-1]["tool_call_id"] if failure == "repeated_id" else "new_id",
+        "type": "function",
+        "function": {
+            "name": "unknown" if failure == "name" else "inspect_files",
+            "arguments": '{"limit":false}' if failure == "schema" else '{"filePaths":["ok"]}',
+        },
+    }
+    assert not await stream_part(handler, admission, diagnostic_chunk({"tool_calls": [tool]}))
+    tail = diagnostic_chunk({}, "stop" if failure == "finish" else "tool_calls")
+    if failure != "truncated":
+        tail += b"data: [DONE]\n\n"
+    if failure == "trailing":
+        tail += diagnostic_chunk({"content": "extra"})
+    with pytest.raises(InvalidReversalError):
+        await stream_part(handler, admission, tail, final=True)
+
+
+@pytest.mark.parametrize(
+    "failure", ["none", "incomplete", "duplicate_end", "model", "history", "schema"]
+)
+async def test_subscription_messages_lifecycle(failure, native_engine):
+    client, calls = native_engine
+    turn = subscription_turn("messages")
+    admission = turn[0]
+    handler, wire = await start_subscription(turn, client)
+    assert wire["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert "temperature" not in wire
+    assert {"stop_here", "summary", "auto", "lookup", "call-1", "extraFlag", "medium", "4096"} <= {
+        s["text"] for s in calls[0]["segments"]
+    }
+    events = stream_events("anthropic")
+    events[0]["message"].update(
+        model="wrong" if failure == "model" else "claude-sonnet-5-5", metadata={"x": "opaque"}
+    )
+    events[-2]["delta"]["stop_details"] = {"x": "opaque"}
+    if failure == "history":
+        events[6]["content_block"]["id"] = "call-1"
+    if failure == "schema":
+        events[7]["delta"]["partial_json"] = '{"other":"'
+        events[8]["delta"]["partial_json"] = 'value"}'
+    if failure == "model":
+        with pytest.raises(InvalidReversalError):
+            await stream_part(handler, admission, sse_bytes("anthropic", events[:1]))
+        return
+    thinking = [
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": ""},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "opaque"},
+        },
+        {"type": "content_block_stop", "index": 0},
+    ]
+    for event in events:
+        if "index" in event:
+            event["index"] += 1
+    early = await stream_part(
+        handler, admission, sse_bytes("anthropic", [*events[:2], *thinking, *events[2:6]])
+    )
+    assert b"Jane Doe" in early and b"opaque" not in early and b"thinking" not in early
+    assert json.loads(SseDecoder().feed(early.decode(), final=True)[2].data)["index"] == 0
+    if failure in ("schema", "history"):
+        with pytest.raises(InvalidReversalError):
+            await stream_part(handler, admission, sse_bytes("anthropic", events[6:]))
+        return
+    assert not await stream_part(handler, admission, sse_bytes("anthropic", events[6:-1]))
+    if failure == "incomplete":
+        with pytest.raises(InvalidReversalError):
+            await stream_part(handler, admission, b"", final=True)
+        return
+    end = sse_bytes("anthropic", events[-1:]) + b"data: [DONE]\n\n"
+    assert not await stream_part(handler, admission, end)
+    if failure == "duplicate_end":
+        with pytest.raises(InvalidReversalError):
+            await stream_part(handler, admission, b"data: [DONE]\n\n", final=True)
+        return
+    released = await stream_part(handler, admission, b"", final=True)
+    assert b"Jane Doe" in released and b"message_stop" in released
+    assert b"opaque" not in released and b"[DONE]" not in released
+
+
+@pytest.mark.parametrize("failure", ["enum", "id", "number", "stop", "orphan", "media", "rebuild"])
+async def test_subscription_inspection_cannot_rewrite_controls_or_break_schema(
+    failure, native_engine, engine_reply
+):
+    turn = subscription_turn("messages")
+    admission, headers, payload = turn
+    properties = payload["tools"][0]["input_schema"]["properties"]
+    if failure == "enum":
+        properties["quoted"]["enum"] = ["Jane Doe"]
+    elif failure == "id":
+        engine_reply["reversal"][REVERSIBLE_TOKEN] = "call-1"
+    elif failure == "number":
+        properties["count"]["default"] = 987654321
+        engine_reply["reversal"][REVERSIBLE_TOKEN] = "987654321"
+    elif failure == "stop":
+        payload["stop_sequences"] = ["Jane Doe"]
+    elif failure == "orphan":
+        payload["messages"][-1]["content"][0]["tool_use_id"] = "unrelated"
+    elif failure == "media":
+        payload["messages"][0]["content"] = [{"type": "image", "source": {"data": "opaque"}}]
+    else:
+        properties["person"]["maxLength"] = 12
+    client, calls = native_engine
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    with pytest.raises(GatewayPolicyError):
+        await handler.handle(body_request(encoded(payload), policy=admission))
+    assert len(calls) == int(failure not in {"orphan", "media"})
+
+
+@pytest.mark.parametrize(
+    "action,detected,overlaps,covered,allowed",
+    [
+        ("pass", 1, 0, {}, True),
+        ("reversible_replace", 1, 1, {"SECOND": 1}, True),
+        ("reversible_replace", 2, 1, {"SECOND": 2}, True),
+        ("reversible_replace", 1, 0, {"SECOND": 1}, False),
+        ("reversible_replace", 1, 1, {}, False),
+        ("reversible_replace", 1, 1, {"PERSON": 1}, False),
+        ("reversible_replace", 2, 1, {"SECOND": 1}, False),
+    ],
+)
+async def test_copilot_mixed_policy_and_overlap(
+    action, detected, overlaps, covered, allowed, engine_reply, native_engine
+):
+    client, _ = native_engine
+    admission, headers = copilot_route("chat")
+    engine_reply["entities"].append("SECOND")
+    engine_reply["analysis"]["overlap_count"] = overlaps
+    if covered:
+        engine_reply["overlap_covered"] = covered
+    engine_reply["report"]["rows"].append(
+        {
+            "entity_type": "SECOND",
+            "action": action,
+            "detected_count": detected,
+            "transformed_count": 0,
+            "unique_transformed_count": 0,
+        }
+    )
+    if action == "pass":
+        engine_reply["applied_actions"].append("pass")
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    payload = {
+        "model": "provider-chat",
+        "messages": [{"role": "user", "content": "Jane Doe approved"}],
+    }
+    result = await handler.handle(body_request(encoded(payload), policy=admission))
+    assert result is not None
+    if allowed:
+        assert (
+            REVERSIBLE_TOKEN + " approved"
+        ).encode() in result.request_body.response.body_mutation.body
+    else:
+        assert result.immediate_response.status.code == 403
 
 
 async def test_copilot_get_errors_result_streams_restored_text(diagnostic_turn, native_engine):
@@ -1193,6 +1502,48 @@ async def test_copilot_socket_protects_text_and_denies_provider_tools(engine_cli
     with pytest.raises(InvalidReversalError, match="tool call limit"):
         for event in openai_stream_events("responses", tools=True):
             processor.feed(event)
+
+
+@pytest.mark.parametrize("case", ["covered", "uncovered", "lane", "model", "tools", "cached"])
+async def test_copilot_socket_subscription_scan(case, native_engine, engine_reply):
+    client, calls = native_engine
+    admission, headers, payload = subscription_turn("responses")
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    lane = "Lane-1"
+    if case in {"covered", "uncovered"}:
+        engine_reply["entities"].append("SECOND")
+        engine_reply["analysis"]["overlap_count"] = 1
+        engine_reply["report"]["rows"].append(
+            dict(
+                engine_reply["report"]["rows"][0],
+                entity_type="SECOND",
+                transformed_count=0,
+                unique_transformed_count=0,
+            )
+        )
+        if case == "covered":
+            engine_reply["overlap_covered"] = {"SECOND": 1}
+    elif case in {"model", "lane"}:
+        engine_reply["reversal"][REVERSIBLE_TOKEN] = lane if case == "lane" else payload["model"]
+    elif case == "tools":
+        payload["tools"] = [{"type": "function", "name": "lookup"}]
+    elif case == "cached":
+        engine_reply["analysis"]["cached_decision_applied"] = True
+    operation = inspect_websocket_request(
+        handler, payload, inherited_sources=[], session_id="gateway", stream_id=lane
+    )
+    if case == "covered":
+        approved = await operation
+        assert approved["model"] == payload["model"] and approved["input"] == REVERSIBLE_TOKEN
+        assert handler.response_notice_allowed
+        assert calls[0]["destination_model"] == COPILOT_SUBSCRIPTION
+        assert calls[0]["stable_placeholders"] and calls[0]["scope"] == "request"
+        assert {lane, payload["model"]} <= {item["text"] for item in calls[0]["segments"]}
+    else:
+        with pytest.raises(InvalidEngineReplyError if case == "cached" else GatewayPolicyError):
+            await operation
+    assert len(calls) == int(case != "tools")
 
 
 @pytest.mark.parametrize(

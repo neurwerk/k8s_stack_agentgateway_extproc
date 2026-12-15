@@ -33,6 +33,7 @@ from agentgateway_extproc.lib.pipeline.mcp_sources import collect_sources, sourc
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
 from agentgateway_extproc.lib.session import make_session_key
 from agentgateway_extproc.lib.websocket_admission import WebSocketAdmission
+from agentgateway_extproc.models.admission import COPILOT_SUBSCRIPTION
 from agentgateway_extproc.models.destination import (
     McpDestinationPolicy,
     ModelDestinationPolicy,
@@ -131,9 +132,10 @@ def ws_upgrade(tmp_path):
         ]
         if auth:
             headers.append(("Authorization", "Bearer synthetic"))
-        return make_mocked_request(
-            method, context["api_path_prefix"] + "/v1/responses" + suffix, headers
-        )
+        path = (context.get("api_path_prefix") or "") + "/v1/responses"
+        if context["provider_id"] == "github-copilot":
+            path = "/responses"
+        return make_mocked_request(method, path + suffix, headers)
 
     return WebSocketAdmission(WebSocketSettings(bindings_file=str(file))), handoff, request, file
 
@@ -181,9 +183,69 @@ def _key_handoff(handoff):
     handoff.update(app_id=None, expires_at=None, key_proof=f"{int(time.time()) + 60}." + "a" * 64)
 
 
-def _ws_gateway(case, handoff, events):
+def _copilot_origins(handoff, file, host):
+    _key_handoff(handoff)
+    context = handoff["request_context"]
+    context.pop("api_path_prefix")
+    context.update(
+        entry_mode="forward_proxy",
+        provider_id="github-copilot",
+        binding_id="copilot",
+        protocol_profile="github-copilot-responses-v1",
+        upstream_authority=host,
+        permissions=["llm:invoke", f"model:{COPILOT_SUBSCRIPTION}:invoke"],
+    )
+    catalog = json.loads(file.read_text().replace("other", COPILOT_SUBSCRIPTION))
+    binding = catalog["bindings"].pop("openai-api")
+    binding.update(
+        provider_id=context["provider_id"],
+        protocol_profile=context["protocol_profile"],
+        paths={"forward_proxy:override": "/responses"},
+        subscription=True,
+    )
+    binding["model_bindings"][COPILOT_SUBSCRIPTION]["upstream_model"] = COPILOT_SUBSCRIPTION
+    binding["credential_sources"][COPILOT_SUBSCRIPTION] = ["override"]
+    for origin in ("api.githubcopilot.com", "api.business.githubcopilot.com"):
+        catalog["bindings"][f"copilot:{origin}"] = binding | {"upstream_authority": origin}
+    file.write_text(json.dumps(catalog))
+
+
+async def test_ws_copilot_origin_and_explicit_grants(ws_upgrade):
+    admission, handoff, request, file = ws_upgrade
+    host = "api.business.githubcopilot.com"
+    _copilot_origins(handoff, file, host)
+    context = handoff["request_context"]
+    for invalid in (None, "api.individual.githubcopilot.com", "other.invalid"):
+        with patch.dict(context, upstream_authority=invalid), pytest.raises(GatewayPolicyError):
+            await admission.accept(request())
+    connection = await admission.accept(request())
+    assert connection.envelope.resolve_model("model-x").resolved_model == "model-x"
+    with pytest.raises(GatewayPolicyError) as denied:
+        connection.envelope.resolve_model("provider-chat")
+    assert denied.value.code == "permission_denied"
+    context["permissions"].append("model:example-chat:invoke")
+    catalog = json.loads(file.read_text())
+    binding = catalog["bindings"][f"copilot:{host}"]
+    binding["model_bindings"]["example-chat"]["allowed_profiles"] = ["github-copilot-chat-v1"]
+    file.write_text(json.dumps(catalog))
+    with pytest.raises(GatewayPolicyError):
+        await admission.revalidate(connection)
+    connection = await admission.accept(request())
+    with pytest.raises(GatewayPolicyError) as unsupported:
+        connection.envelope.resolve_model("provider-chat")
+    assert unsupported.value.code == "unsupported_feature"
+    binding["upstream_authority"] = "api.githubcopilot.com"
+    file.write_text(json.dumps(catalog))
+    with pytest.raises(GatewayPolicyError):
+        await admission.accept(request())
+
+
+def _ws_gateway(case, handoff, file, events):
     if case.startswith("key_"):
         _key_handoff(handoff)
+    elif case.endswith(".githubcopilot.com"):
+        _copilot_origins(handoff, file, case)
+        handoff["request_context"]["permissions"].append("model:example-chat:invoke")
 
     async def refresh(check):
         context = handoff["request_context"]
@@ -203,9 +265,15 @@ def _ws_gateway(case, handoff, events):
         return web.Response(status={"key_denied": 403, "key_unavailable": 503}.get(case, 204))
 
     async def provider(upgrade):
+        context = handoff["request_context"]
+        path = f"/ws/{'a' * 64}/{context['binding_id']}/override"
+        host = context.get("upstream_authority")
+        if host:
+            path += f"/{host}"
         valid = (
-            upgrade.raw_path == f"/ws/{'a' * 64}/openai-api/override"
-            and len(upgrade.headers.get("Authorization", "")) == 16384 + len("Bearer ")
+            upgrade.raw_path == path
+            and len(upgrade.headers.get("Authorization", ""))
+            == (32 if host else 16384) + len("Bearer ")
             and "x-neurwerk-ws-context" not in upgrade.headers
         )
         events.append("upgrade" if valid else "unexpected")
@@ -236,6 +304,8 @@ def _ws_gateway(case, handoff, events):
         "key_denied",
         "key_unavailable",
         "key_redirect",
+        "api.githubcopilot.com",
+        "api.business.githubcopilot.com",
     ],
 )
 async def test_ws_listener_dispatch_boundary(
@@ -253,7 +323,9 @@ async def test_ws_listener_dispatch_boundary(
     if case == "changed":
         monkeypatch.setattr(ConversationState, "prepare", change_after_scan)
 
-    server = _ws_gateway(case, handoff, events)
+    server = _ws_gateway(case, handoff, file, events)
+    copilot = case.endswith(".githubcopilot.com")
+    key_allowed = copilot or case == "key_allowed"
     await server.start_server(max_field_size=17 * 1024)
     async with server, ClientSession() as client, asyncio.timeout(10):
         settings = Settings(
@@ -277,7 +349,7 @@ async def test_ws_listener_dispatch_boundary(
         context = json.dumps(handoff)
         headers = {
             "x-neurwerk-ws-context": "{" + context[1:].rjust(64 * 1024 - 1),
-            "Authorization": "Bearer " + "x" * 16384,
+            "Authorization": "Bearer " + "x" * (32 if copilot else 16384),
         }
         try:
             await listener.start()
@@ -288,7 +360,10 @@ async def test_ws_listener_dispatch_boundary(
                     assert "malformed-sentinel" not in await response.text()
                     assert "malformed-sentinel" not in caplog.text
             async with client.ws_connect(url, headers=headers) as socket:
-                create = '{"type":"response.create","model":"example-chat","input":"Jane Doe"}'
+                model = "provider-chat" if copilot else "example-chat"
+                create = json.dumps(
+                    {"type": "response.create", "model": model, "input": "Jane Doe"}
+                )
                 if case == "upload_over":
                     # The reader rejects the frame header before the writer finishes.
                     with suppress(ConnectionError, ClientConnectionError):
@@ -301,20 +376,18 @@ async def test_ws_listener_dispatch_boundary(
                     assert reply.type == WSMsgType.CLOSE and reply.data == 1009
                 else:
                     await socket.send_str(create.ljust(5 * MEBIBYTE if case == "exact" else 1024))
-                    accepted = case in {"exact", "key_allowed"}
+                    accepted = key_allowed or case == "exact"
                     expected = "server_error" if accepted else "operation_rejected"
                     assert (await socket.receive_json())["error"]["code"] == expected
-                    if case == "key_allowed":
+                    if key_allowed:
                         await socket.send_str(create)
                         assert (await socket.receive_json())["error"]["code"] == expected
         finally:
             await listener.close()
     if case == "changed":
         assert file.read_text().endswith("\n")
-    if case.startswith("key_"):
-        assert events == ["upgrade"] + (
-            ["refresh", "message"] * 2 if case == "key_allowed" else ["refresh"]
-        )
+    if "key_proof" in handoff:
+        assert events == ["upgrade"] + (["refresh", "message"] * 2 if key_allowed else ["refresh"])
     elif case in {"exact", "response_over"}:
         assert events == ["upgrade", "message"]
     else:
