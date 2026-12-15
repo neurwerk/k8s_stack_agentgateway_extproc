@@ -7,6 +7,17 @@ from collections.abc import Mapping
 
 import aiohttp
 
+from agentgateway_extproc.config.settings import EngineSettings
+
+
+def create_mtls_context(settings: EngineSettings) -> ssl.SSLContext:
+    """Verify server names against the configured CA and present the extProc identity."""
+    if not settings.ca_cert or not settings.client_cert or not settings.client_key:
+        raise ValueError("extProc mTLS requires a CA, client certificate and key")  # noqa: TRY003
+    context = ssl.create_default_context(cafile=settings.ca_cert)
+    context.load_cert_chain(certfile=settings.client_cert, keyfile=settings.client_key)
+    return context
+
 
 async def _single_attempt(
     request: aiohttp.ClientRequest, handler: aiohttp.ClientHandlerType

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -161,7 +162,7 @@ class WebSocketSettings(BaseModel):
     enabled: bool = False
     port: int = Field(default=9001, ge=1, le=65535)
     bindings_file: str = "/etc/neurwerk/websocket/bindings.json"
-    gateway_url: str = "ws://infra-agentgateway-gateway.infra-agentgateway.svc.cluster.local:8083"
+    gateway_url: str = "wss://infra-agentgateway-gateway.infra-agentgateway.svc.cluster.local:8083"
     max_connections: int = Field(default=32, ge=1)
     max_concurrent_operations: int = Field(default=4, ge=1)
     idle_seconds: int = Field(default=300, ge=1)
@@ -169,10 +170,11 @@ class WebSocketSettings(BaseModel):
 
     @model_validator(mode="after")
     def validate_origin(self) -> WebSocketSettings:
-        """Disallow credentials, query strings and path overrides."""
+        """Require WSS except for explicit loopback test servers."""
         url = urlsplit(self.gateway_url)
+        loopback = re.fullmatch(r"ws://(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?/?", self.gateway_url)
         if (
-            url.scheme not in {"ws", "wss"}
+            (url.scheme != "wss" and not loopback)
             or not url.hostname
             or url.username is not None
             or url.port == 0

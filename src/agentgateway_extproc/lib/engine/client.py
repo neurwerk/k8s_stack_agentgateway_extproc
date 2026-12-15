@@ -13,7 +13,7 @@ import aiohttp
 from neurwerk_request_segments import ExtractedRequest, TextSegment
 
 from agentgateway_extproc.config.settings import EngineSettings
-from agentgateway_extproc.lib.http import create_session
+from agentgateway_extproc.lib.http import create_mtls_context, create_session
 from agentgateway_extproc.lib.json_limits import JsonBudgetError, strict_json_loads
 from agentgateway_extproc.lib.pipeline.mcp_sources import SOURCE_PATTERN, source_union
 from agentgateway_extproc.lib.request_segments import extract_request
@@ -51,20 +51,11 @@ class EngineClient:
         """Configure the client; an injected client is useful for tests."""
         tls_context: ssl.SSLContext | bool = True
         if client is None:
-            ca_cert = settings.ca_cert
-            client_cert = settings.client_cert
-            client_key = settings.client_key
-            if (
-                not settings.base_url.startswith("https://")
-                or not ca_cert
-                or not client_cert
-                or not client_key
-            ):
+            if not settings.base_url.startswith("https://"):
                 raise ValueError(  # noqa: TRY003
                     "production engine client requires HTTPS and client mTLS"
                 )
-            tls_context = ssl.create_default_context(cafile=ca_cert)
-            tls_context.load_cert_chain(certfile=client_cert, keyfile=client_key)
+            tls_context = create_mtls_context(settings)
         self._settings = settings
         self._client = client or create_session(
             settings.timeout,

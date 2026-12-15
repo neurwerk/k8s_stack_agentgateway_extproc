@@ -17,7 +17,7 @@ from aiohttp import web
 from agentgateway_extproc.config.settings import MAX_REQUEST_BYTES, Settings
 from agentgateway_extproc.lib.docling import DoclingClient
 from agentgateway_extproc.lib.engine.client import EngineClient
-from agentgateway_extproc.lib.http import create_session
+from agentgateway_extproc.lib.http import create_mtls_context, create_session
 from agentgateway_extproc.lib.json_limits import strict_json_loads
 from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
 from agentgateway_extproc.lib.pipeline.conversation import ConversationState, ResponseOperation
@@ -102,8 +102,13 @@ class WebSocketListener:
         self.client = client
         self.docling = docling
         self.preferences = preferences
-        self.admission = WebSocketAdmission(settings.websocket)
-        self.pool = create_session(10, limit=settings.websocket.max_connections)
+        tls = (
+            create_mtls_context(settings.engine)
+            if settings.websocket.gateway_url.startswith("wss://")
+            else True
+        )
+        self.admission = WebSocketAdmission(settings.websocket, tls=tls)
+        self.pool = create_session(10, tls=tls, limit=settings.websocket.max_connections)
         self.operations = asyncio.Semaphore(settings.websocket.max_concurrent_operations)
         self.ready = False
         self._connections: set[_Session] = set()

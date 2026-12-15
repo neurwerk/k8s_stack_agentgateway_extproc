@@ -60,6 +60,27 @@ from .conftest import (
 from .test_mcp_modern import modern_headers, modern_request
 
 
+@pytest.mark.parametrize(
+    "origin",
+    ["ws://gateway:8083", "ws://localhost:8083", "ws://192.0.2.1:8083", "ws://127.0.0.1.test:8083"],
+)
+def test_ws_gateway_rejects_plaintext_non_loopback(origin):
+    with pytest.raises(ValidationError):
+        WebSocketSettings(gateway_url=origin)
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "wss://infra-agentgateway-gateway.infra-agentgateway.svc.cluster.local:8083",
+        "ws://127.0.0.1:8083",
+        "ws://[::1]:8083",
+    ],
+)
+def test_ws_gateway_accepts_secure_service_and_loopback(origin):
+    assert WebSocketSettings(gateway_url=origin).gateway_url == origin
+
+
 @pytest.fixture
 def ws_upgrade(tmp_path):
     envelope = json.loads((Path(__file__).parent / "fixtures/admission-v6.json").read_text())

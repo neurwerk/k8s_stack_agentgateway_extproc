@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import re
+import ssl
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -218,12 +219,15 @@ def _envelope(context: AdmissionContext, binding: _Binding, path: str) -> Admiss
 class WebSocketAdmission:
     """Pin each upgrade and refresh bridge-backed grants immediately before dispatch."""
 
-    def __init__(self, settings: WebSocketSettings) -> None:
+    def __init__(
+        self, settings: WebSocketSettings, *, tls: ssl.SSLContext | Literal[True] = True
+    ) -> None:
         """Retain the projected path, never a descriptor across ConfigMap swaps."""
         self._file = Path(settings.bindings_file)
         gateway = urlsplit(settings.gateway_url)
         scheme = {"ws": "http", "wss": "https"}[gateway.scheme]
         self._check_url = f"{scheme}://{gateway.netloc}/validate/websocket"
+        self._tls = tls
         self._limit = settings.max_concurrent_operations
         self._pool: ClientSession | None = None
 
@@ -299,7 +303,9 @@ class WebSocketAdmission:
         if len(body) > 65_536:
             raise GatewayPolicyError("permission_denied")
         if self._pool is None:
-            self._pool = create_session(timeout=5, limit=self._limit, auto_decompress=False)
+            self._pool = create_session(
+                timeout=5, tls=self._tls, limit=self._limit, auto_decompress=False
+            )
         try:
             async with (
                 asyncio.timeout(5),
