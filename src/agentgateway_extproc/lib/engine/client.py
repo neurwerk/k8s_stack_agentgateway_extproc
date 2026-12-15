@@ -150,6 +150,7 @@ class EngineClient:
         session_key: str,
         *,
         document: bool = False,
+        stable_placeholders: bool = False,
         text_pii_enabled: bool = True,
         text_pii_observe: bool = False,
         visual_findings: VisualFindings | None = None,
@@ -173,7 +174,12 @@ class EngineClient:
         }
         wire.update(
             _analysis_controls(
-                document, text_pii_enabled, visual_findings, sources, text_pii_observe
+                document,
+                text_pii_enabled,
+                visual_findings,
+                sources,
+                text_pii_observe,
+                stable_placeholders,
             )
         )
         if destination_model is not None:
@@ -229,6 +235,7 @@ def _analysis_controls(
     findings: VisualFindings | None,
     sources: list[str],
     observe: bool,
+    stable_placeholders: bool,
 ) -> dict[str, object]:
     if (findings is not None and not document) or (
         findings is None and not text_pii_enabled and not sources
@@ -237,6 +244,8 @@ def _analysis_controls(
     controls: dict[str, object] = {}
     if observe:
         controls["text_pii_observe"] = True
+    elif stable_placeholders and document and text_pii_enabled:
+        controls["stable_placeholders"] = True
     if sources:
         controls["mcp_sources"] = sources
     if findings is not None:

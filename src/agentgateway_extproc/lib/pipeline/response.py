@@ -163,8 +163,8 @@ def _reverse_json_values(
         transformed: dict[str, Any] = {}
         for key, item in value.items():
             if protocol_fields and _reasoning_field(handler.response_api_kind, value, key, path):
-                # Model output stays byte-identical at the string-value level, including
-                # late signatures. Readable client replay is inspected on the next request.
+                # Never rewrite signed or encrypted state here. The WebSocket processor
+                # handles editable Responses reasoning before this protocol traversal.
                 transformed[key] = item
             elif key in reflections:
                 transformed[key] = reflections[key]
@@ -566,8 +566,8 @@ def _image_notice_visible(handler: StreamHandler) -> bool:
     )
 
 
-class SseResponseProcessor:
-    """Transform Chat and Responses SSE events without buffering the whole response."""
+class _ResponseStream:
+    """Restore validated Chat and Responses events across semantic output channels."""
 
     def __init__(self, handler: StreamHandler) -> None:
         """Initialize event framing and stream-local output channels."""
@@ -575,7 +575,6 @@ class SseResponseProcessor:
         self._nes_text = handler.admission is not None and is_nes_route(
             handler.admission.request_context
         )
-        self._decoder = SseDecoder()
         self._rewriters: dict[str, PlaceholderStreamRewriter] = {}
         self._guard_strippers: dict[str, GuardStreamStripper] = {}
         self._held: list[SseEvent] = []
@@ -589,6 +588,7 @@ class SseResponseProcessor:
         self._responses_count_source: str | None = None
         self._responses_tail_held = False
         self._responses_terminal_type: str | None = None
+        self._inserted_deltas = 0
         self._profile = (
             OpenAIStreamValidator(
                 handler.response_api_kind,
@@ -601,52 +601,25 @@ class SseResponseProcessor:
             else None
         )
 
-    def feed(self, text: str, *, final: bool) -> str:
-        """Transform complete SSE events and retain terminal frames for notices."""
-        output: list[str] = []
-        for event in self._decoder.feed(text, final=final):
-            if self._profile is not None and not self._profile.frame(event):
-                continue
-            self._reject_event_metadata(event)
-            if self._terminal_seen:
-                if event.data != "[DONE]":
-                    raise InvalidReversalError("SSE stream contains data after its terminal event")
-                self._held.append(event)
-                continue
-            output.extend(self._transform_event(event))
-            terminal = self._is_terminal(event)
-            if terminal:
-                self._terminal_seen = True
-            if self._hold_event(event, terminal=terminal):
-                self._held.append(event)
-                continue
-            output.append(event.render())
-        if final:
-            if self._profile is not None:
-                self._profile.finish()
-                self._handler.reasoning_digests.update(self._profile.reasoning_digests)
-            detached: list[tuple[str, str]] = []
-            for key, stripper in self._guard_strippers.items():
-                if key not in self._rewriters:
-                    stripper.feed("", final=True)
-            for key, rewriter in self._rewriters.items():
-                guarded = ""
-                if guard_stripper := self._guard_strippers.get(key):
-                    guarded = guard_stripper.feed("", final=True)
-                tail, hits, misses = rewriter.feed(guarded, final=True)
-                _record(
-                    self._handler,
-                    hits,
-                    misses,
-                    allow_invalid=rewriter.marks_invalid,
-                )
-                if tail and not rewriter.marks_invalid:
-                    raise InvalidReversalError("response ended with detached placeholder output")
-                if tail:
-                    detached.append((key, tail))
-            output.extend(self._render_detached_tails(detached))
-            output.extend(self._render_terminal())
-        return "".join(output)
+    def _finish_channels(self) -> list[tuple[str, str]]:
+        detached: list[tuple[str, str]] = []
+        for key, stripper in self._guard_strippers.items():
+            if key not in self._rewriters:
+                stripper.feed("", final=True)
+        for key in list(self._rewriters):
+            if tail := self._finish_channel(key):
+                detached.append((key, tail))
+        return detached
+
+    def _finish_channel(self, key: str) -> str:
+        stripper = self._guard_strippers.pop(key, None)
+        guarded = stripper.feed("", final=True) if stripper else ""
+        rewriter = self._rewriters.pop(key)
+        tail, hits, misses = rewriter.feed(guarded, final=True)
+        _record(self._handler, hits, misses, allow_invalid=rewriter.marks_invalid)
+        if tail and not rewriter.marks_invalid:
+            raise InvalidReversalError("response ended with detached placeholder output")
+        return tail
 
     def _reject_event_metadata(self, event: SseEvent) -> None:
         if not self._handler.restore_placeholders:
@@ -684,8 +657,27 @@ class SseResponseProcessor:
                 payload["created"] = self._profile.identity[2]
         if not isinstance(payload, dict):
             raise InvalidReversalError("SSE event data must be a JSON object")
+        tail = self._transform_payload(payload)
+        before_finish = (
+            self._finish_nes_text(payload)
+            if self._nes_text and not self._tool_execution_requested
+            else []
+        )
+        if tail is not None:
+            frame = SseEvent(lines=[("event", tail["type"]), ("data", _json_dumps(tail))])
+            if self._responses_tail_held:
+                self._held.append(frame)
+            else:
+                before_finish.append(frame.render())
+        event.replace_data(_json_dumps(payload))
+        self._handler.failed_response = None
+        return before_finish
+
+    def _transform_payload(self, payload: dict[str, Any]) -> dict[str, Any] | None:
         self._tool_execution_requested |= _requests_tool_execution(self._handler, payload)
+        tail = None
         if self._handler.response_api_kind == "responses":
+            tail = self._finish_response_text(payload)
             self._transform_responses(payload)
         else:
             self._transform_chat(payload)
@@ -693,14 +685,25 @@ class SseResponseProcessor:
             validated = _reverse_json_values(self._handler, payload)
             payload.clear()
             payload.update(validated)
-        before_finish = (
-            self._finish_nes_text(payload)
-            if self._nes_text and not self._tool_execution_requested
-            else []
+        return tail
+
+    def _finish_response_text(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        """Release a retained invalid-token marker before its text channel closes."""
+        if not isinstance(payload.get("sequence_number"), int):
+            return None
+        payload["sequence_number"] += self._inserted_deltas
+        if payload.get("type") != "response.output_text.done":
+            return None
+        key = (
+            f"responses:{payload.get('item_id')}:{payload.get('output_index')}:"
+            f"{payload.get('content_index')}:text"
         )
-        event.replace_data(_json_dumps(payload))
-        self._handler.failed_response = None
-        return before_finish
+        if key not in self._rewriters or not (tail := self._finish_channel(key)):
+            return None
+        sequence = payload["sequence_number"]
+        self._inserted_deltas += 1
+        payload["sequence_number"] += 1
+        return _text_delta(self._responses_text_coordinates[key], tail, sequence)
 
     def _finish_nes_text(self, payload: dict[str, Any]) -> list[str]:
         """Release retained edit text while its choice is still open on the client."""
@@ -823,10 +826,6 @@ class SseResponseProcessor:
             self._select_responses_snapshot_target(payload)
             if not self._handler.response_structured_json:
                 self._reverse_responses_event_text(payload)
-            if self._handler.restore_placeholders:
-                transformed = _reverse_json_values(self._handler, payload)
-                payload.clear()
-                payload.update(transformed)
 
     def _select_responses_snapshot_target(self, payload: dict[str, Any]) -> None:
         if self._responses_coordinates is not None:
@@ -930,23 +929,26 @@ class SseResponseProcessor:
                 # StreamHandler's decoded/emitted byte budgets bound this tail.
                 self._chat_tail_held = True
             return terminal or self._chat_tail_held
+        return self._hold_responses(_event_payload(event)) or terminal
+
+    def _hold_responses(self, payload: dict[str, Any] | None) -> bool:
         if self._responses_tail_held:
             return True
-        payload = _event_payload(event)
-        coordinates = self._responses_coordinates
+        if payload is None or payload.get("type") != "response.output_text.done":
+            return False
+        coordinates = (
+            payload.get("item_id"),
+            payload.get("output_index"),
+            payload.get("content_index"),
+        )
         if (
-            coordinates is not None
+            self._responses_coordinates in (None, coordinates)
             and self._handler.response_notice_allowed
             and _notice_configured(self._handler)
-            and payload is not None
-            and payload.get("type") == "response.output_text.done"
-            and payload.get("item_id") == coordinates[0]
-            and payload.get("output_index") == coordinates[1]
-            and payload.get("content_index") == coordinates[2]
         ):
             self._responses_tail_held = True
             return True
-        return terminal
+        return False
 
     def _is_terminal(self, event: SseEvent) -> bool:
         if event.data == "[DONE]":
@@ -979,6 +981,14 @@ class SseResponseProcessor:
         )
 
     def _render_terminal(self) -> list[str]:
+        notice = self._terminal_notice()
+        if not notice:
+            return [event.render() for event in self._held]
+        if self._handler.response_api_kind == "responses":
+            return self._render_responses_notice(notice)
+        return self._render_chat_notice(notice)
+
+    def _terminal_notice(self) -> str:
         notice = _render_handler_notice(self._handler)
         if self._handler.incomplete_extractions and (
             not notice
@@ -996,16 +1006,14 @@ class SseResponseProcessor:
             or not self._handler.response_notice_allowed
             or self._tool_execution_requested
         ):
-            return [event.render() for event in self._held]
-        if self._handler.response_api_kind == "responses":
-            if not self._handler.incomplete_extractions and self._responses_terminal_type in {
-                "response.failed",
-                "response.incomplete",
-                "error",
-            }:
-                return [event.render() for event in self._held]
-            return self._render_responses_notice(notice)
-        return self._render_chat_notice(notice)
+            return ""
+        if not self._handler.incomplete_extractions and self._responses_terminal_type in {
+            "response.failed",
+            "response.incomplete",
+            "error",
+        }:
+            return ""
+        return notice
 
     def _render_detached_tails(self, detached: list[tuple[str, str]]) -> list[str]:
         """Emit safe markers retained until the semantic channel reached EOF."""
@@ -1030,15 +1038,7 @@ class SseResponseProcessor:
         sequence = self._first_held_sequence()
         response_events: list[str] = []
         for offset, (coordinates, tail) in enumerate(responses):
-            item_id, output_index, content_index = coordinates
-            payload = {
-                "type": "response.output_text.delta",
-                "item_id": item_id,
-                "output_index": output_index,
-                "content_index": content_index,
-                "delta": tail,
-                "sequence_number": sequence + offset,
-            }
+            payload = _text_delta(coordinates, tail, sequence + offset)
             response_events.append(
                 SseEvent(
                     lines=[("event", "response.output_text.delta"), ("data", _json_dumps(payload))]
@@ -1116,14 +1116,7 @@ class SseResponseProcessor:
         if coordinates is None:
             return [event.render() for event in self._held]
         sequence = self._first_held_sequence()
-        delta = {
-            "type": "response.output_text.delta",
-            "item_id": coordinates[0],
-            "output_index": coordinates[1],
-            "content_index": coordinates[2],
-            "delta": notice,
-            "sequence_number": sequence,
-        }
+        delta = _text_delta(coordinates, notice, sequence)
         notice_event = SseEvent(
             lines=[("event", "response.output_text.delta"), ("data", _json_dumps(delta))]
         )
@@ -1138,6 +1131,196 @@ class SseResponseProcessor:
                     event.replace_data(_json_dumps(payload))
             output.append(event.render())
         return output
+
+
+def _text_delta(coordinates: tuple[str, int, int], text: str, sequence: int) -> dict[str, Any]:
+    return {
+        "type": "response.output_text.delta",
+        "item_id": coordinates[0],
+        "output_index": coordinates[1],
+        "content_index": coordinates[2],
+        "delta": text,
+        "sequence_number": sequence,
+    }
+
+
+class SseResponseProcessor(_ResponseStream):
+    """Transform Chat and Responses SSE events without buffering the whole response."""
+
+    def __init__(self, handler: StreamHandler) -> None:
+        """Initialize incremental framing for one HTTP response."""
+        super().__init__(handler)
+        self._decoder = SseDecoder()
+
+    def feed(self, text: str, *, final: bool) -> str:
+        """Transform complete SSE events and retain terminal frames for notices."""
+        output: list[str] = []
+        for event in self._decoder.feed(text, final=final):
+            if self._profile is not None and not self._profile.frame(event):
+                continue
+            self._reject_event_metadata(event)
+            if self._terminal_seen:
+                if event.data != "[DONE]":
+                    raise InvalidReversalError("SSE stream contains data after its terminal event")
+                self._held.append(event)
+                continue
+            output.extend(self._transform_event(event))
+            terminal = self._is_terminal(event)
+            if terminal:
+                self._terminal_seen = True
+            if self._hold_event(event, terminal=terminal):
+                self._held.append(event)
+                continue
+            output.append(event.render())
+        if final:
+            if self._profile is not None:
+                self._profile.finish()
+                self._handler.reasoning_digests.update(self._profile.reasoning_digests)
+            output.extend(self._render_detached_tails(self._finish_channels()))
+            output.extend(self._render_terminal())
+        return "".join(output)
+
+
+def _response_usage(value: object) -> dict[str, object] | None:
+    """Retain reported token counts only, excluding attribution and provider extensions."""
+    if not isinstance(value, dict):
+        return None
+    usage: dict[str, object] = {}
+    for name in ("input_tokens", "output_tokens", "total_tokens"):
+        if (count := value.get(name)) is not None:
+            usage[name] = _token_count(count)
+    for name, keys in (
+        ("input_tokens_details", ("cached_tokens", "cache_write_tokens")),
+        ("output_tokens_details", ("reasoning_tokens",)),
+    ):
+        details = value.get(name)
+        if details is None:
+            continue
+        if not isinstance(details, dict):
+            raise InvalidReversalError("invalid Responses token details")
+        counters = {key: _token_count(details[key]) for key in keys if details.get(key) is not None}
+        if counters:
+            usage[name] = counters
+    return usage or None
+
+
+def _token_count(value: object) -> int:
+    if type(value) is not int or value < 0:
+        raise InvalidReversalError("invalid Responses token count")
+    return value
+
+
+class WebSocketResponseProcessor(_ResponseStream):
+    """Process one Responses operation, finishing on its validated terminal event."""
+
+    def __init__(self, handler: StreamHandler, *, previous_response_id: str | None) -> None:
+        """Use only the verified parent supplied by the operation owner."""
+        super().__init__(handler)
+        if handler.response_api_kind != "responses":
+            raise InvalidReversalError("WebSocket operation requires Responses")
+        self._validator = self._profile or OpenAIStreamValidator(
+            "responses", max_tool_calls=handler.max_tool_calls_per_response
+        )
+        self._previous_response_id = previous_response_id
+        self._pending: list[dict[str, Any]] = []
+        self.outcome: str | None = None
+        self.call_ids: set[str] = set()
+        self.usage: dict[str, object] | None = None
+
+    @property
+    def terminal(self) -> bool:
+        """Return whether this operation has a validated outcome."""
+        return self.outcome is not None
+
+    @property
+    def response_id(self) -> str | None:
+        """Expose the validated start identity for early duplicate checks."""
+        return self._validator.identity[0] if self._validator.identity else None
+
+    def feed(self, payload: dict[str, object]) -> list[dict[str, object]]:
+        """Consume one decoded provider event without transport framing."""
+        try:
+            sanitized = self._validator.accept_websocket(
+                payload, previous_response_id=self._previous_response_id
+            )
+            response = payload.get("response")
+            if isinstance(response, dict):
+                usage = _response_usage(response.get("usage"))
+                if usage is not None:
+                    self.usage = usage
+            if sanitized is not None:
+                self._pending.clear()
+                self.outcome = str(sanitized["type"]).removeprefix("response.")
+                return [sanitized]
+            if self._validator.terminal:
+                self._pending.append(payload)
+                self._responses_terminal_type = str(payload["type"])
+                output = self._finish_responses()
+                self.outcome = self._responses_terminal_type.removeprefix("response.")
+                if self.outcome == "completed":
+                    self.call_ids = self._validator.call_ids.copy()
+                    self._handler.reasoning_digests.update(self._validator.reasoning_digests)
+                return output
+            # Defer function events until all argument snapshots have been validated.
+            if self._validator.call_ids or self._hold_responses(payload):
+                self._pending.append(payload)
+                return []
+            tail = self._restore_event(payload)
+        except ValueError:
+            raise InvalidReversalError("invalid Responses provider event") from None
+        return [tail, payload] if tail is not None else [payload]
+
+    def _restore_event(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        response = payload.get("response")
+        if response is not None:
+            if isinstance(metadata := response.get("metadata"), dict):
+                response["metadata"] = {
+                    key: _reverse_complete(self._handler, value) for key, value in metadata.items()
+                }
+            for item in response["output"]:
+                self._restore_reasoning_item(item)
+        if "item" in payload:
+            self._restore_reasoning_item(payload["item"])
+        event_type = payload["type"]
+        if event_type.startswith(("response.reasoning_summary_text.", "response.reasoning_text.")):
+            if event_type.endswith(".delta"):
+                index = payload.get("summary_index", payload.get("content_index"))
+                key = f"{event_type}:{payload['output_index']}:{index}"
+                self._transform_stream_string(payload, "delta", key)
+            else:
+                payload["text"] = _reverse_complete(self._handler, payload["text"])
+        elif event_type == "response.reasoning_summary_part.done":
+            part = payload["part"]
+            part["text"] = _reverse_complete(self._handler, part["text"])
+        return self._transform_payload(payload)
+
+    def _restore_reasoning_item(self, item: dict[str, Any]) -> None:
+        # Responses replay fingerprints cover only encrypted_content.
+        if item["type"] == "reasoning":
+            for field in ("summary", "content"):
+                for part in item.get(field) or []:
+                    part["text"] = _reverse_complete(self._handler, part["text"])
+
+    def _finish_responses(self) -> list[dict[str, object]]:
+        pending: list[dict[str, Any]] = []
+        for event in self._pending:
+            if (tail := self._restore_event(event)) is not None:
+                pending.append(tail)
+            pending.append(event)
+        self._pending.clear()
+        if self._finish_channels():
+            raise InvalidReversalError("unclosed Responses text channel")
+        notice = self._terminal_notice()
+        coordinates = self._responses_coordinates
+        if notice and coordinates is not None:
+            # A retained invalid-token marker belongs before the notice.
+            start = 1 if pending[0]["type"] == "response.output_text.delta" else 0
+            delta = _text_delta(coordinates, notice, pending[start]["sequence_number"])
+            for event in pending[start:]:
+                event["sequence_number"] += 1
+                _append_notice_to_snapshots(event, coordinates, notice)
+            pending.insert(start, delta)
+        return [*pending]
 
 
 def _responses_snapshot_text_target(

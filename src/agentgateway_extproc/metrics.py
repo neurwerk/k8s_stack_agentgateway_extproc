@@ -23,6 +23,10 @@ rejection_exports_total = Counter(
     "extproc_rejection_exports_total", "Debug rejection export outcomes", ["outcome"]
 )
 active_streams = Gauge("extproc_active_streams", "Active ext_proc streams")
+active_websockets = Gauge("extproc_active_websockets", "Open Responses WebSockets")
+active_websocket_operations = Gauge(
+    "extproc_active_websocket_operations", "Responses operations in inspection or streaming"
+)
 response_transport_total = Counter(
     "extproc_response_transport_total",
     "Response streams handled by format and encoding",

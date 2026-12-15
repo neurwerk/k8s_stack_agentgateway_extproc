@@ -3,6 +3,7 @@
 import json
 import logging
 from copy import deepcopy
+from typing import Any
 from unittest.mock import patch
 
 import grpc
@@ -18,6 +19,7 @@ from agentgateway_extproc.lib.pipeline.diagnostics import diagnostic_json
 from agentgateway_extproc.lib.pipeline.guard import GUARD_INSTRUCTION
 from agentgateway_extproc.lib.pipeline.mcp_sources import source_marker
 from agentgateway_extproc.lib.pipeline.openai_response import validate_json_response
+from agentgateway_extproc.lib.pipeline.response import WebSocketResponseProcessor
 from agentgateway_extproc.lib.pipeline.sse import SseDecoder
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
 from agentgateway_extproc.models.exceptions import InvalidReversalError
@@ -545,32 +547,72 @@ async def test_chat_held_choices_keep_detached_markers_after_text(
             assert "PII protection notice" not in text
 
 
-@pytest.mark.parametrize("tools,source_tail", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize(
+    "tools,source_tail,notice",
+    [(False, False, True), (True, False, True), (False, True, True), (False, True, False)],
+)
+@pytest.mark.parametrize("websocket", [False, True])
 async def test_responses_stream_notice_matches_snapshots(
-    admission, reasoning_engine, tools, source_tail
+    admission, reasoning_engine, tools, source_tail, notice, websocket
 ):
     engine_client, _ = reasoning_engine
     handler = await notice_handler(admission, engine_client, "responses", stream=True)
+    handler.response_notice_allowed = notice
     handler.mcp_sources = ["MCP_TOOL_SALESFORCE"] if source_tail else []
-    emitted = b""
-    for event in stream_events(
+    source = stream_events(
         "responses",
         text="<REV_PERSON" if source_tail else REVERSIBLE_TOKEN,
         tools=tools,
         empty_terminal=tools,
-    ):
-        reply = await handler.handle(
-            response_body(event_bytes("responses", event), end_of_stream=False, policy=admission)
-        )
+    )
+    if websocket:
+        processor = WebSocketResponseProcessor(handler, previous_response_id="parent")
+        for event in source:
+            if "response" in event:
+                event["response"]["previous_response_id"] = "parent"
+                event["response"]["instructions"] = GUARD_INSTRUCTION
+                event["response"]["metadata"] = {"person": REVERSIBLE_TOKEN}
+        events: list[dict[str, Any]] = [
+            result for event in source for result in processor.feed(event)
+        ]
+        assert processor.terminal and processor.outcome == "completed"
+        assert processor.call_ids == ({"call-example"} if tools else set())
+        assert processor.response_id == events[-1]["response"]["id"]
+        assert processor.usage == {
+            "input_tokens": 20,
+            "output_tokens": 10,
+            "total_tokens": 30,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0},
+        }
+        assert events[-1]["response"]["previous_response_id"] == "parent"
+        for snapshot in (events[0], events[-1]):
+            assert snapshot["response"]["metadata"] == {"person": "Jane Doe"}
+        assert GUARD_INSTRUCTION not in json.dumps(events, ensure_ascii=False)
+        with pytest.raises(InvalidReversalError):
+            processor.feed(source[-1])
+    else:
+        emitted = b""
+        for event in source:
+            reply = await handler.handle(
+                response_body(
+                    event_bytes("responses", event), end_of_stream=False, policy=admission
+                )
+            )
+            emitted += reply.response_body.response.body_mutation.streamed_response.body
+        reply = await handler.handle(response_body(b"", policy=None))
         emitted += reply.response_body.response.body_mutation.streamed_response.body
-    reply = await handler.handle(response_body(b"", policy=None))
-    emitted += reply.response_body.response.body_mutation.streamed_response.body
-    events = [json.loads(frame.data) for frame in SseDecoder().feed(emitted.decode(), final=True)]
+        events = [
+            json.loads(frame.data) for frame in SseDecoder().feed(emitted.decode(), final=True)
+        ]
+    assert [event["sequence_number"] for event in events] == list(range(len(events)))
+    types = [event["type"] for event in events]
+    assert "response.output_text.delta" not in types[types.index("response.output_text.done") :]
     text = "".join(
         event["delta"] for event in events if event["type"] == "response.output_text.delta"
     )
     assert text.startswith("<PII_INVALID_" if source_tail else "Jane Doe")
-    assert text.count("PII protection notice — ") == (0 if tools else 1)
+    assert text.count("PII protection notice — ") == int(notice and not tools)
     assert (
         next(event["text"] for event in events if event["type"] == "response.output_text.done")
         == text
@@ -578,11 +620,138 @@ async def test_responses_stream_notice_matches_snapshots(
     completed = [event["item"] for event in events if event["type"] == "response.output_item.done"]
     assert completed[0]["content"][0]["text"] == text
     if tools:
-        assert b"PII protection notice" not in emitted
+        assert "PII protection notice" not in json.dumps(events)
+        arguments = "".join(
+            event["delta"]
+            for event in events
+            if event["type"] == "response.function_call_arguments.delta"
+        )
+        assert arguments == completed[1]["arguments"]
         assert json.loads(completed[1]["arguments"]) == {"person": "Jane Doe", "count": 1}
         assert events[-1]["response"]["output"] == []
     else:
         assert events[-1]["response"]["output"] == completed
+
+
+async def test_websocket_readable_reasoning_restores_but_encrypted_state_is_opaque(
+    admission, reasoning_engine
+):
+    handler = await notice_handler(admission, reasoning_engine[0], "responses", stream=True)
+    processor = WebSocketResponseProcessor(handler, previous_response_id=None)
+    source = stream_events("responses", reasoning=True)
+    text = GUARD_INSTRUCTION + REVERSIBLE_TOKEN
+    for event in source:
+        if event["type"] == "response.reasoning_text.delta":
+            event["delta"] = text
+        elif event["type"] == "response.reasoning_text.done":
+            event["text"] = text
+        elif event["type"] in {"response.output_item.done", "response.completed"}:
+            item = event["item"] if "item" in event else event["response"]["output"][0]
+            if item["type"] == "reasoning":
+                item["content"][0]["text"] = text
+                item["encrypted_content"] = REVERSIBLE_TOKEN
+    output: list[dict[str, Any]] = [result for event in source for result in processor.feed(event)]
+    summary = "".join(
+        event["delta"]
+        for event in output
+        if event["type"] == "response.reasoning_summary_text.delta"
+    )
+    assert summary == "Summary Jane Doe"
+    assert next(e["delta"] for e in output if e["type"] == "response.reasoning_text.delta") == (
+        "Jane Doe"
+    )
+    item = output[-1]["response"]["output"][0]
+    assert item == next(e["item"] for e in output if e["type"] == "response.output_item.done")
+    assert item["summary"][0]["text"] == summary
+    assert item["content"][0]["text"] == "Jane Doe"
+    assert item["encrypted_content"] == REVERSIBLE_TOKEN
+    assert len(handler.reasoning_digests) == 1
+
+
+@pytest.mark.parametrize("empty_terminal", [False, True])
+async def test_websocket_completed_rejects_incomplete_call(
+    admission, reasoning_engine, empty_terminal
+):
+    handler = await notice_handler(admission, reasoning_engine[0], "responses", stream=True)
+    processor = WebSocketResponseProcessor(handler, previous_response_id=None)
+    events = stream_events("responses", tools=True, empty_terminal=empty_terminal)
+    if empty_terminal:
+        events[-2]["item"]["status"] = "incomplete"
+    else:
+        events[-1]["response"]["output"][-1]["status"] = "incomplete"
+    for event in events[:-1]:
+        processor.feed(event)
+    with pytest.raises(InvalidReversalError):
+        processor.feed(events[-1])
+    assert not processor.terminal and not processor.call_ids
+
+
+@pytest.mark.parametrize("closed", [False, True])
+async def test_websocket_truncated_tool_never_publishes_arguments_or_receipts(
+    admission, reasoning_engine, closed
+):
+    handler = await notice_handler(admission, reasoning_engine[0], "responses", stream=True)
+    processor = WebSocketResponseProcessor(handler, previous_response_id=None)
+    events = stream_events("responses", tools=True, reasoning=True)
+    partial = '{"private":"' + SENTINEL
+    events[-5]["delta"] = partial
+    events[-4]["delta"] = ""
+    events[-3]["arguments"] = partial
+    events[-2]["item"].update(status="incomplete", arguments=partial)
+    events[-1]["type"] = "response.incomplete"
+    events[-1]["response"].update(
+        status="incomplete", incomplete_details={"reason": "max_output_tokens"}
+    )
+    events[-1]["response"]["output"][-1].update(status="incomplete", arguments=partial)
+    if not closed:
+        del events[-3:-1]
+    output = [result for event in events for result in processor.feed(event)]
+    assert processor.outcome == "incomplete" and processor.terminal
+    assert not processor.call_ids and not handler.reasoning_digests
+    assert output[-1]["type"] == "response.incomplete"
+    assert SENTINEL not in json.dumps(output) and "function_call" not in json.dumps(output)
+
+
+@pytest.mark.parametrize("outcome", ["completed", "incomplete", "failed", "error"])
+async def test_websocket_empty_operation_terminals(admission, reasoning_engine, outcome):
+    handler = await notice_handler(admission, reasoning_engine[0], "responses", stream=True)
+    processor = WebSocketResponseProcessor(handler, previous_response_id=None)
+    events = stream_events("responses", empty_terminal=True)
+    terminal: dict[str, Any] = events[-1]
+    error = {"code": "previous_response_not_found", "message": SENTINEL}
+    if outcome == "error":
+        terminal = {"type": "error", "status": 400, "error": error}
+    else:
+        processor.feed(events[0])
+        terminal["type"] = f"response.{outcome}"
+        response = terminal["response"]
+        response.update(status=outcome, usage=None)
+        if outcome == "failed":
+            response["error"] = error
+        if outcome == "incomplete":
+            response["incomplete_details"] = {"reason": "max_output_tokens"}
+    output = processor.feed(terminal)
+    assert processor.terminal and processor.outcome == outcome
+    assert processor.usage is None and not processor.call_ids
+    assert len(output) == 1 and "PII protection notice" not in json.dumps(output)
+    if outcome in {"failed", "error"}:
+        assert SENTINEL not in json.dumps(output)
+        assert "previous_response_not_found" in json.dumps(output)
+
+
+async def test_response_parent_only_accepted_for_matching_websocket(admission, reasoning_engine):
+    handler = await notice_handler(admission, reasoning_engine[0], "responses", stream=True)
+    created = stream_events("responses")[0]
+    created["response"]["previous_response_id"] = "unexpected"
+    processor = WebSocketResponseProcessor(handler, previous_response_id="expected")
+    with pytest.raises(InvalidReversalError):
+        processor.feed(created)
+    with pytest.raises(ValidationError):
+        await handler.handle(response_body(event_bytes("responses", created), policy=admission))
+    with pytest.raises(ValidationError):
+        validate_json_response(
+            "responses", response_payload("responses") | {"previous_response_id": "unexpected"}
+        )
 
 
 def allow_local_reroute(admission):

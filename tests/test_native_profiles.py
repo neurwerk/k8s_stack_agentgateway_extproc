@@ -12,9 +12,12 @@ from neurwerk_request_segments import extract_request, parse_request
 from agentgateway_extproc.config.settings import EngineSettings, Settings
 from agentgateway_extproc.controllers.grpc_servicer import ExtProcServicer
 from agentgateway_extproc.lib.engine.client import EngineClient
+from agentgateway_extproc.lib.notice.inject import NOTICE_HEADING
 from agentgateway_extproc.lib.pipeline.copilot_stream import CopilotCompletionStream
 from agentgateway_extproc.lib.pipeline.guard import GUARD_INSTRUCTION
 from agentgateway_extproc.lib.pipeline.mcp_sources import source_marker
+from agentgateway_extproc.lib.pipeline.request import inspect_websocket_request
+from agentgateway_extproc.lib.pipeline.response import WebSocketResponseProcessor
 from agentgateway_extproc.lib.pipeline.sse import SseDecoder
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
 from agentgateway_extproc.models.exceptions import (
@@ -31,6 +34,7 @@ from .conftest import (
     response_body,
     response_headers,
 )
+from .openai_fixtures import stream_events as openai_stream_events
 from .test_fail_closed import FakeAioContext, StreamAbortedError
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -1137,9 +1141,58 @@ async def test_copilot_text_conversations_preserve_wire_model_and_response(kind,
         response_body(response.replace("Jane Doe", REVERSIBLE_TOKEN).encode(), policy=admission)
     )
     assert res is not None
-    assert json.loads(
-        res.response_body.response.body_mutation.streamed_response.body
-    ) == json.loads(response)
+    restored = json.loads(res.response_body.response.body_mutation.streamed_response.body)
+    if kind == "responses":
+        part = restored["output"][0]["content"][0]
+        assert part["text"].count(NOTICE_HEADING) == 1
+        part["text"], _, notice = part["text"].partition(f"\n\n---\n**{NOTICE_HEADING}")
+        assert "| Entity | Request | Response |" in notice
+        assert "| Person |" in notice and "1 restored" in notice
+        assert "Jane Doe" not in notice
+    assert restored == json.loads(response)
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"tools": [{"type": "function", "name": "lookup"}]},
+        {"input": [{"type": "function_call_output", "call_id": "c1", "output": "result"}]},
+        {"input": [{"type": "reasoning", "summary": []}]},
+        {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "x"}]}]},
+        {"metadata": {"source": "private"}},
+    ],
+)
+async def test_copilot_socket_rejects_unqualified_inputs_before_scan(update, native_engine):
+    client, calls = native_engine
+    admission, headers = copilot_route("responses")
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    with pytest.raises(GatewayPolicyError) as error:
+        await inspect_websocket_request(
+            handler,
+            {"model": "provider-chat", "input": "text", **update},
+            inherited_sources=[],
+            session_id="gateway",
+        )
+    assert error.value.code == "unsupported_feature"
+    assert not calls
+
+
+async def test_copilot_socket_protects_text_and_denies_provider_tools(engine_client):
+    admission, headers = copilot_route("responses")
+    handler = StreamHandler(engine_client)
+    await handler.handle(header_request(headers, policy=admission))
+    approved = await inspect_websocket_request(
+        handler,
+        {"model": "provider-chat", "input": "Jane Doe", "store": False},
+        inherited_sources=[],
+        session_id="gateway",
+    )
+    assert approved["input"] == REVERSIBLE_TOKEN and handler.response_notice_allowed
+    processor = WebSocketResponseProcessor(handler, previous_response_id=None)
+    with pytest.raises(InvalidReversalError, match="tool call limit"):
+        for event in openai_stream_events("responses", tools=True):
+            processor.feed(event)
 
 
 @pytest.mark.parametrize(

@@ -1,4 +1,4 @@
-"""Start the gRPC ext_proc server and HTTP health sidecar."""
+"""Start the gRPC and WebSocket transports and HTTP health sidecar."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import uvicorn
 from agentgateway_extproc.config.settings import Settings, get_settings
 from agentgateway_extproc.controllers.grpc_servicer import ExtProcServicer
 from agentgateway_extproc.controllers.health import create_http_app
+from agentgateway_extproc.controllers.websocket import WebSocketListener
 from agentgateway_extproc.gen import ext_proc_pb2_grpc
 from agentgateway_extproc.lib.docling import DoclingClient
 from agentgateway_extproc.lib.engine.client import EngineClient
@@ -23,7 +24,7 @@ from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
 
 
 def main() -> None:
-    """Run both adapter servers until interrupted."""
+    """Run the adapter until interrupted."""
     settings = get_settings()
     logging.basicConfig(
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -55,15 +56,25 @@ async def _run(settings: Settings) -> None:
         preferences = NoticePreferencesClient(settings.notice_preferences)
         clients.push_async_callback(preferences.close)
         server = create_grpc_server(settings, client, docling, preferences)
-        await _serve(settings, server, client)
+        listener = None
+        if settings.websocket.enabled:
+            listener = WebSocketListener(settings, client, docling, preferences)
+            clients.push_async_callback(listener.close)
+            await listener.start()
+        await _serve(settings, server, client, listener)
 
 
-async def _serve(settings: Settings, server: grpc.aio.Server, client: EngineClient) -> None:
+async def _serve(
+    settings: Settings,
+    server: grpc.aio.Server,
+    client: EngineClient,
+    listener: WebSocketListener | None,
+) -> None:
     server.add_insecure_port("[::]:9000")
     await server.start()
     http_server = uvicorn.Server(
         uvicorn.Config(
-            create_http_app(client),
+            create_http_app(client, listener),
             host="0.0.0.0",
             port=8000,
             log_config=None,
@@ -81,7 +92,10 @@ async def _serve(settings: Settings, server: grpc.aio.Server, client: EngineClie
         await http_server.serve()
     finally:
         try:
-            await server.stop(grace=settings.shutdown_grace_seconds)
+            async with asyncio.TaskGroup() as drain:
+                if listener is not None:
+                    drain.create_task(listener.drain())
+                await server.stop(grace=settings.shutdown_grace_seconds)
         finally:
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)

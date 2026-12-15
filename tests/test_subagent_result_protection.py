@@ -69,6 +69,9 @@ async def test_next_pii_enabled_parent_request_masks_subagent_tool_result(engine
     assert b"Jane Doe" not in forwarded_body
     forwarded = json.loads(forwarded_body)
     assert forwarded["model"] == "test"
+    guard = forwarded["messages"][0]["content"]
+    assert "subagents" in guard and "NEURWERK_MCP_SOURCES" in guard
+    assert "parent agent" in guard and "Never invent classifications" in guard
     pair = [
         message for message in forwarded["messages"] if message["role"] in {"assistant", "tool"}
     ]

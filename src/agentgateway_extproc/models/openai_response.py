@@ -226,7 +226,7 @@ class ReflectedFunctionTool(EngineResponseToolDefinition):
     output_schema: None = None
 
 
-class ResponsesResponse(MetadataEnvelope):
+class ResponseEnvelope(MetadataEnvelope):
     """Validate output and reflected content without mirroring provider accounting."""
 
     id: Identifier
@@ -235,9 +235,7 @@ class ResponsesResponse(MetadataEnvelope):
     completed_at: Count | None = None
     access_programs: ControlMetadata | None = None
     model: Identifier
-    status: ItemStatus
     output: list[OutputItem] = Field(max_length=256)
-    error: None = None
     incomplete_details: IncompleteDetails | None = None
     usage: UsageMetadata | None = None
     tool_usage: UsageMetadata | None = None
@@ -265,6 +263,48 @@ class ResponsesResponse(MetadataEnvelope):
     ) = None
 
 
+class ResponsesResponse(ResponseEnvelope):
+    """Only non-error lifecycles are eligible for content restoration."""
+
+    status: ItemStatus
+    error: None = None
+
+
+class ProviderError(ResponseModel):
+    """Read a provider failure only to select a fixed public error."""
+
+    code: Identifier | None = None
+    type: Identifier | None = None
+    message: str
+    param: str | None = None
+
+
+class FailedResponse(ResponseEnvelope):
+    """A failed operation cannot supply a continuation or output."""
+
+    status: Literal["failed"]
+    error: ProviderError
+
+
+class WebSocketError(ResponseModel):
+    """WebSocket errors can precede a response and lack a sequence number."""
+
+    type: Literal["error"]
+    status: Annotated[int, Field(ge=400, le=599)] | None = None
+    sequence_number: Count | None = None
+    error: ProviderError
+
+
+class StreamError(ResponseModel):
+    """The flat Responses stream error carries its own sequence number."""
+
+    type: Literal["error"]
+    sequence_number: Count
+    code: Identifier | None = None
+    message: str
+    param: str | None = None
+
+
 class SafetyBuffering(ResponseModel):
     """Provider safety facts, forwarded without changing stream handling."""
 
@@ -287,6 +327,13 @@ class LifecycleEvent(ResponseEvent):
         "response.created", "response.in_progress", "response.completed", "response.incomplete"
     ]
     response: ResponsesResponse
+
+
+class FailedEvent(ResponseEvent):
+    """A failed WebSocket response must match the active response identity."""
+
+    type: Literal["response.failed"]
+    response: FailedResponse
 
 
 class ItemEvent(ResponseEvent):

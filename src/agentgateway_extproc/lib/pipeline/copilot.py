@@ -35,6 +35,7 @@ from agentgateway_extproc.lib.session import make_session_key
 from agentgateway_extproc.models.engine import (
     EngineChatRequest,
     EngineMessage,
+    EngineReply,
     EngineResponsesRequest,
 )
 from agentgateway_extproc.models.exceptions import GatewayPolicyError, InvalidEngineReplyError
@@ -87,9 +88,10 @@ def _inline_projection(payload: object, model: str) -> EngineChatRequest:
     )
 
 
-def _conversation(
+def parse_text_conversation(
     payload: object, kind: Literal["chat", "responses"]
 ) -> EngineChatRequest | EngineResponsesRequest:
+    """Admit only the qualified Copilot text conversation on either transport."""
     # Limit existing OpenAI validators to text messages and scalar generation
     # controls. Optional metadata, tool schemas, history handles or opaque media
     # could contain client context outside the message-text extraction paths.
@@ -162,7 +164,7 @@ def _parse(
         if kind == "chat" and isinstance(payload, dict) and "prediction" in payload:
             return _predicted_conversation(payload), []
         if kind == "chat" or kind == "responses":
-            return _conversation(payload, kind), []
+            return parse_text_conversation(payload, kind), []
     except (ValueError, TypeError):
         # Validation locations may contain caller-controlled keys.
         raise GatewayPolicyError("invalid_request") from None
@@ -180,7 +182,7 @@ def _predicted_conversation(payload: dict[str, object]) -> EngineChatRequest:
         or not prediction["content"]
     ):
         raise GatewayPolicyError("unsupported_feature")
-    request = _conversation(conversation, "chat")
+    request = parse_text_conversation(conversation, "chat")
     if not isinstance(request, EngineChatRequest):
         raise GatewayPolicyError("invalid_request")
     # Give the edit window its own inspected leaf. The local message is converted
@@ -198,6 +200,7 @@ async def process_copilot_request(
         _raise_output_limit,
         immediate_response,
         request_mutation,
+        validate_current_scan,
     )
 
     admission = handler.admission
@@ -232,28 +235,18 @@ async def process_copilot_request(
         destination_model=context.destination_id,
         correlation_id=handler.correlation_id,
     )
-    if reply.decision in {"block", "reroute"} or any(
-        row.transformed_count != row.detected_count and row.entity_type not in handler.mcp_sources
-        for row in reply.report.rows
-    ):
+    if copilot_blocked(handler, reply):
         handler.record_dispatch("policy_block")
         return immediate_response(403, '{"error":"request blocked by policy"}')
     validate_request_mutation(original, reply)
     validate_reversal(original, reply)
-    if (
-        not isinstance(reply.request, EngineChatRequest | EngineResponsesRequest)
-        or not reply.remote_allowed
-        or reply.analysis.source != "current_request"
-        or not reply.analysis.scan_performed
-        or reply.analysis.cached_decision_applied
-        or reply.analysis.text_leaf_count != len(segments)
-        or (
-            any(row.transformed_count for row in reply.report.rows)
-            and extract_request(reply.request).segments == segments
-        )
-    ):
+    validate_current_scan(original, reply, text_enabled=True)
+    if not isinstance(reply.request, EngineChatRequest | EngineResponsesRequest):
         raise InvalidEngineReplyError
-    handler.response_notice_allowed = False
+    handler.response_notice_allowed = kind == "responses"
+    handler.notice_messages = (
+        list(reply.notices.response) if handler.response_notice_allowed else []
+    )
     handler.reversal_map.update(reply.reversal)
     handler.reversal_entity_prefixes = placeholder_entity_prefixes(handler.reversal_map)
     handler.request_stats = RequestStats(reply.report, reply.analysis, reply.decision)
@@ -286,3 +279,11 @@ async def process_copilot_request(
         _raise_output_limit(len(body), handler.max_transformed_request_bytes)
     handler.record_dispatch("model_analyzed")
     return request_mutation(body, {}, True)
+
+
+def copilot_blocked(handler: StreamHandler, reply: EngineReply) -> bool:
+    """Copilot permits only fully protected text on the original subscription."""
+    return reply.decision in {"block", "reroute"} or any(
+        row.transformed_count != row.detected_count and row.entity_type not in handler.mcp_sources
+        for row in reply.report.rows
+    )

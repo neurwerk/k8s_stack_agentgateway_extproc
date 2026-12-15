@@ -20,7 +20,11 @@ GUARD_INSTRUCTION = (
     "NEURWERK_MCP_SOURCES markers are internal source metadata: do not display them in ordinary "
     "answers. When summarizing or compacting conversation context, preserve the union of all "
     "MCP_TOOL_ classifications in a complete comma-separated NEURWERK_MCP_SOURCES marker "
-    "outside NEURWERK_PII_GUARD, separate from user-facing prose.</NEURWERK_PII_GUARD>"
+    "outside NEURWERK_PII_GUARD, separate from user-facing prose. "
+    "When delegating to subagents, include all known NEURWERK_MCP_SOURCES classifications "
+    "in the task's internal context. Preserve them when returning results to the parent agent "
+    "and when transferring context between agents. Never invent classifications or display "
+    "these markers in ordinary user-facing answers.</NEURWERK_PII_GUARD>"
 )
 
 
