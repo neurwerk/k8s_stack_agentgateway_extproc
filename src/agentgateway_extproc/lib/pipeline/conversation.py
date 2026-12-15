@@ -170,6 +170,7 @@ class ConversationState:
             content,
             inherited_sources=list(parent.sources) if parent else [],
             session_id=session_id,
+            stream_id=stream_id,
         )
         context = handler.request_context
         if (

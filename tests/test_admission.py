@@ -115,8 +115,8 @@ async def websocket_events(operation, response_id, *, failed=False, **options):
             event["response"].update(
                 id=response_id, previous_response_id=operation.payload.get("previous_response_id")
             )
-        if operation.stream_id:
-            event["stream_id"] = operation.stream_id
+        if "stream_id" in operation.payload:
+            event["stream_id"] = operation.payload["stream_id"]
         output.extend(await operation.feed(event))
     return output
 
@@ -141,33 +141,44 @@ async def test_websocket_warmup_and_forks_isolate_verified_history(
             "unique_transformed_count": 0,
         },
     )
-    engine_reply["analysis"]["text_leaf_count"] = 2
+    lane = "Lane_1.a"
+    engine_reply["analysis"]["text_leaf_count"] = 3
     engine_reply["request"] = {
         "model": "test",
         "instructions": marker + REVERSIBLE_TOKEN,
-        "input": "",
+        "input": [{"role": "user", "content": ""}, {"role": "user", "content": lane}],
     }
     handler = websocket_handler(admission, engine_client)
     warmup = await state.prepare(
-        handler, create | {"generate": False, "instructions": marker + "Jane Doe", "stream_id": "a"}
+        handler,
+        create | {"generate": False, "instructions": marker + "Jane Doe", "stream_id": lane},
     )
     assert "input" not in warmup.payload
     assert warmup.payload["generate"] is False and warmup.payload["store"] is False
     assert "Jane Doe" not in str(warmup.payload) and REVERSIBLE_TOKEN in str(warmup.payload)
-    assert all(event["stream_id"] == "a" for event in await websocket_events(warmup, "root"))
+    assert warmup.payload["stream_id"] == lane
+    assert all(event["stream_id"] == lane for event in await websocket_events(warmup, "root"))
     handler.clear_sensitive_state()
 
     second = REVERSIBLE_TOKEN.replace("0123456789abcdef", "1111111111111111")
-    engine_reply["analysis"]["text_leaf_count"] = 1
-    engine_reply.update(request={"model": "test", "input": second}, reversal={second: "Tom Doe"})
-    fork = create | {"previous_response_id": "root", "input": "Tom Doe", "stream_id": "b"}
+    engine_reply["analysis"]["text_leaf_count"] = 2
+    engine_reply.update(
+        request={
+            "model": "test",
+            "input": [{"role": "user", "content": second}, {"role": "user", "content": lane}],
+        },
+        reversal={second: "Tom Doe"},
+    )
+    fork = create | {"previous_response_id": "root", "input": "Tom Doe"}
     handler = websocket_handler(admission, engine_client)
-    child = await state.prepare(handler, fork)
+    child = await state.prepare(handler, fork | {"stream_id": lane})
+    assert child.payload["stream_id"] == lane
     assert handler.mcp_sources == ["MCP_TOOL_SEARCH"]
     output = await websocket_events(child, "child")
-    assert "Jane Doe" in str(output) and all(event["stream_id"] == "b" for event in output)
+    assert "Jane Doe" in str(output) and all(event["stream_id"] == lane for event in output)
     handler.clear_sensitive_state()
 
+    engine_reply["analysis"]["text_leaf_count"] = 1
     engine_reply.update(
         request={"model": "test", "input": REVERSIBLE_TOKEN},
         reversal={REVERSIBLE_TOKEN: "Jane Doe"},

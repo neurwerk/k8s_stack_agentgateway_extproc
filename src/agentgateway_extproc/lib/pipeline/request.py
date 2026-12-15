@@ -157,6 +157,7 @@ async def inspect_websocket_request(
     *,
     inherited_sources: list[str],
     session_id: str,
+    stream_id: str | None = None,
 ) -> dict[str, object]:
     """Inspect one Responses operation after the socket has verified its envelope."""
     admission = handler.admission
@@ -181,6 +182,7 @@ async def inspect_websocket_request(
             body,
             session_id=session_id,
             inherited_sources=inherited_sources,
+            stream_id=stream_id,
         )
     except (
         EnginePolicyError,
@@ -206,6 +208,7 @@ async def _inspect_request(
     *,
     session_id: str | None = None,
     inherited_sources: list[str] | None = None,
+    stream_id: str | None = None,
 ) -> ext_proc_pb2.ProcessingResponse | dict[str, object]:
     """Apply shared inspection; only HTTP produces a request mutation."""
     policy = handler.destination_policy
@@ -559,9 +562,9 @@ async def _inspect_request(
                 '{"error":"Document extraction is incomplete; a visible warning cannot '
                 'be included safely in a structured or tool-enabled response."}',
             )
-        if websocket and not copilot and isinstance(request, EngineResponsesRequest):
+        if websocket and isinstance(request, EngineResponsesRequest):
             string_input = isinstance(request.input, str)
-            projection = _inspection_controls(request)
+            projection = _inspection_controls(request, stream_id, copilot=copilot)
             if projection is not None:
                 items = (
                     [EngineResponseMessage(role="user", content=request.input)]
@@ -961,9 +964,12 @@ def _reject_tool_media(value: object) -> None:
             _reject_tool_media(child)
 
 
-def _inspection_controls(request: EngineResponsesRequest) -> EngineResponseFunctionOutput | None:
+def _inspection_controls(
+    request: EngineResponsesRequest, stream_id: str | None, *, copilot: bool
+) -> EngineResponseFunctionOutput | None:
     """Project metadata and immutable control strings into the same local segment scan."""
-    shape = extract_request(request).control_shape()
+    # Copilot's text-only parser leaves only the socket lane to inspect here.
+    shape = {} if copilot else extract_request(request).control_shape()
     metadata = request.metadata or {}
     fixed = dict.fromkeys(metadata)
 
@@ -980,10 +986,11 @@ def _inspection_controls(request: EngineResponsesRequest) -> EngineResponseFunct
 
     # The shared extractor already covers editable leaves. Check schema enums,
     # names, JSON argument keys and other free-form controls without changing them.
+    collect(stream_id)
     for key, value in shape.items():
         if key not in {"input", "metadata", "model"}:
             collect(value)
-    for item in _dict_list(shape["input"]):
+    for item in _dict_list(shape.get("input")):
         collect(item.get("id"))
         collect(item.get("status"))
         if item.get("type") in {"function_call", "function_call_output"}:
