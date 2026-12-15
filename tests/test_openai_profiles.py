@@ -712,17 +712,34 @@ async def test_websocket_truncated_tool_never_publishes_arguments_or_receipts(
     assert SENTINEL not in json.dumps(output) and "function_call" not in json.dumps(output)
 
 
-@pytest.mark.parametrize("outcome", ["completed", "incomplete", "failed", "error"])
-async def test_websocket_empty_operation_terminals(admission, reasoning_engine, outcome):
+@pytest.mark.parametrize(
+    "outcome,tail",
+    [
+        ("completed", False),
+        ("incomplete", False),
+        ("failed", False),
+        ("error", False),
+        ("failed", True),
+        ("error", True),
+    ],
+)
+async def test_websocket_empty_operation_terminals(admission, reasoning_engine, outcome, tail):
     handler = await notice_handler(admission, reasoning_engine[0], "responses", stream=True)
+    if tail:
+        handler.response_notice_allowed = False
     processor = WebSocketResponseProcessor(handler, previous_response_id=None)
-    events = stream_events("responses", empty_terminal=True)
+    events = stream_events("responses", text="<REV_PERSON", empty_terminal=True)
     terminal: dict[str, Any] = events[-1]
     error = {"code": "previous_response_not_found", "message": SENTINEL}
+    prefix = []
+    if tail:
+        prefix = [result for event in events[:-1] for result in processor.feed(event)]
+        assert any(str(event.get("delta")).startswith("<PII_INVALID_") for event in prefix)
+    elif outcome != "error":
+        processor.feed(events[0])
     if outcome == "error":
         terminal = {"type": "error", "status": 400, "error": error}
     else:
-        processor.feed(events[0])
         terminal["type"] = f"response.{outcome}"
         response = terminal["response"]
         response.update(status=outcome, usage=None)
@@ -737,6 +754,11 @@ async def test_websocket_empty_operation_terminals(admission, reasoning_engine, 
     if outcome in {"failed", "error"}:
         assert SENTINEL not in json.dumps(output)
         assert "previous_response_not_found" in json.dumps(output)
+    if outcome == "error":
+        assert "sequence_number" not in output[0]
+    elif tail:
+        numbers = [event["sequence_number"] for event in prefix + output]
+        assert numbers == list(range(len(numbers)))
 
 
 async def test_response_parent_only_accepted_for_matching_websocket(admission, reasoning_engine):

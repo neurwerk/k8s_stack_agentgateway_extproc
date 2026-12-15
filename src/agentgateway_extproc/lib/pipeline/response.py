@@ -1250,6 +1250,8 @@ class WebSocketResponseProcessor(_ResponseStream):
                     self.usage = usage
             if sanitized is not None:
                 self._pending.clear()
+                # Apply the same sequence offset as for ordinary events.
+                self._finish_response_text(sanitized)
                 self.outcome = str(sanitized["type"]).removeprefix("response.")
                 return [sanitized]
             if self._validator.terminal:
