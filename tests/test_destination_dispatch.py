@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
+import time
+from contextlib import suppress
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from aiohttp import ClientConnectionError, ClientSession, WSMsgType, web
+from aiohttp.test_utils import TestServer as ProviderServer
+from aiohttp.test_utils import make_mocked_request
 from pydantic import ValidationError
 
+from agentgateway_extproc.config.settings import MEBIBYTE, Settings, WebSocketSettings
 from agentgateway_extproc.controllers.grpc_servicer import ExtProcServicer
+from agentgateway_extproc.controllers.websocket import WebSocketListener
 from agentgateway_extproc.gen import ext_proc_pb2
+from agentgateway_extproc.lib.docling import DoclingClient
+from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
+from agentgateway_extproc.lib.pipeline.conversation import ConversationState
 from agentgateway_extproc.lib.pipeline.mcp import (
     MCP_PROTOCOL_VERSION,
     McpHeaderContext,
@@ -20,6 +32,7 @@ from agentgateway_extproc.lib.pipeline.mcp import (
 from agentgateway_extproc.lib.pipeline.mcp_sources import collect_sources, source_marker
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
 from agentgateway_extproc.lib.session import make_session_key
+from agentgateway_extproc.lib.websocket_admission import WebSocketAdmission
 from agentgateway_extproc.models.destination import (
     McpDestinationPolicy,
     ModelDestinationPolicy,
@@ -45,6 +58,337 @@ from .conftest import (
     response_headers,
 )
 from .test_mcp_modern import modern_headers, modern_request
+
+
+@pytest.mark.parametrize(
+    "origin",
+    ["ws://gateway:8083", "ws://localhost:8083", "ws://192.0.2.1:8083", "ws://127.0.0.1.test:8083"],
+)
+def test_ws_gateway_rejects_plaintext_non_loopback(origin):
+    with pytest.raises(ValidationError):
+        WebSocketSettings(gateway_url=origin)
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "wss://infra-agentgateway-gateway.infra-agentgateway.svc.cluster.local:8083",
+        "ws://127.0.0.1:8083",
+        "ws://[::1]:8083",
+    ],
+)
+def test_ws_gateway_accepts_secure_service_and_loopback(origin):
+    assert WebSocketSettings(gateway_url=origin).gateway_url == origin
+
+
+@pytest.fixture
+def ws_upgrade(tmp_path):
+    envelope = json.loads((Path(__file__).parent / "fixtures/admission-v6.json").read_text())
+    context = envelope["request_context"]
+    prefix = "/override/bindings/openai-api"
+    context.update(
+        protocol_profile="openai-responses-v1", api_path_prefix=prefix, policy_revision="a" * 64
+    )
+    context["permissions"].extend(["model:other:invoke", "provider:openai:global-use"])
+    policy = envelope["destination_policy"]
+    del policy["principal_id"]
+    for modes in policy.values():
+        if isinstance(modes, dict):
+            modes["other"] = modes["example-chat"]
+    models = envelope["model_bindings"]
+    models["other"] = models["example-chat"] | {
+        "upstream_model": "other-alias",
+        "required_permissions": ["llm:invoke", "model:other:invoke"],
+    }
+    path = prefix + "/v1/responses"
+    binding = {
+        "provider_id": "openai",
+        "protocol_profile": context["protocol_profile"],
+        "paths": {"api:override": path, "api:global": path.removeprefix("/override")},
+        "destination_policy": policy,
+        "model_bindings": models,
+        "reroute_targets": {},
+        "credential_sources": {"example-chat": ["override"], "other": ["global"]},
+        "subscription": False,
+        "upstream_authority": None,
+    }
+    file = tmp_path / "bindings.json"
+    file.write_text(
+        json.dumps(
+            {"policy_revision": context["policy_revision"], "bindings": {"openai-api": binding}}
+        )
+    )
+    handoff = {"request_context": context, "app_id": "agentgateway", "expires_at": time.time() + 60}
+
+    def request(*extra, method="GET", suffix="", auth=True):
+        headers = [
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ("x-neurwerk-ws-context", json.dumps(handoff)),
+            *extra,
+        ]
+        if auth:
+            headers.append(("Authorization", "Bearer synthetic"))
+        return make_mocked_request(
+            method, context["api_path_prefix"] + "/v1/responses" + suffix, headers
+        )
+
+    return WebSocketAdmission(WebSocketSettings(bindings_file=str(file))), handoff, request, file
+
+
+async def test_ws_mode_applies_to_aliases_and_drops_untrusted_headers(ws_upgrade):
+    admission, handoff, request, _ = ws_upgrade
+    connection = await admission.accept(request(("X-Auth-App", "spoof"), ("X-Session-ID", "other")))
+    assert connection.headers == {"Authorization": "Bearer synthetic"}
+    assert connection.app_id == "agentgateway"
+    assert connection.envelope.resolve_model("example-chat").resolved_model == "provider-chat"
+    with pytest.raises(GatewayPolicyError):
+        connection.envelope.resolve_model("other-alias")
+    context = handoff["request_context"]
+    context.update(provider_credential_source="global", api_path_prefix="/bindings/openai-api")
+    with pytest.raises(GatewayPolicyError):
+        await admission.accept(request())
+    connection = await admission.accept(request(auth=False))
+    assert connection.headers == {}
+    assert connection.envelope.resolve_model("other-alias").destination_id == "other"
+    with pytest.raises(GatewayPolicyError):
+        connection.envelope.resolve_model("provider-chat")
+    context["permissions"].remove("provider:openai:global-use")
+    with pytest.raises(GatewayPolicyError):
+        await admission.accept(request(auth=False))
+
+
+async def test_ws_rechecks_expiry_and_exact_policy_after_inspection(ws_upgrade):
+    admission, handoff, request, file = ws_upgrade
+    connection = await admission.accept(request())
+    await admission.revalidate(connection)
+    with (
+        patch.object(time, "time", return_value=handoff["expires_at"]),
+        pytest.raises(GatewayPolicyError),
+    ):
+        await admission.revalidate(connection)
+    file.write_text(file.read_text().replace("provider-chat", "different-provider-model"))
+    with pytest.raises(GatewayPolicyError):
+        await admission.revalidate(connection)
+
+
+def _key_handoff(handoff):
+    handoff["request_context"].update(
+        credential_context_version="1", credential_kind="personal", credential_id="synthetic-key"
+    )
+    handoff.update(app_id=None, expires_at=None, key_proof=f"{int(time.time()) + 60}." + "a" * 64)
+
+
+def _ws_gateway(case, handoff, events):
+    if case.startswith("key_"):
+        _key_handoff(handoff)
+
+    async def refresh(check):
+        context = handoff["request_context"]
+        fields = ("request_id", "principal_id", "credential_kind", "credential_id", "permissions")
+        expected = {name: context[name] for name in fields}
+        expected["proof"] = handoff.get("key_proof")
+        forbidden = {"authorization", "cookie", "x-neurwerk-ws-context", "proxy-authorization"}
+        valid = (
+            check.raw_path == "/validate/websocket"
+            and check.content_type == "application/json"
+            and not forbidden.intersection(name.lower() for name in check.headers)
+            and await check.json() == expected
+        )
+        events.append("refresh" if valid else "unexpected")
+        if case == "key_redirect":
+            return web.Response(status=307, headers={"Location": "/other"})
+        return web.Response(status={"key_denied": 403, "key_unavailable": 503}.get(case, 204))
+
+    async def provider(upgrade):
+        valid = (
+            upgrade.raw_path == f"/ws/{'a' * 64}/openai-api/override"
+            and len(upgrade.headers.get("Authorization", "")) == 16384 + len("Bearer ")
+            and "x-neurwerk-ws-context" not in upgrade.headers
+        )
+        events.append("upgrade" if valid else "unexpected")
+        socket = web.WebSocketResponse()
+        await socket.prepare(upgrade)
+        async for message in socket:
+            events.append("message")
+            assert message.json()["model"] == "provider-chat"
+            event = '{"type":"error","sequence_number":0,"message":"synthetic"}'
+            await socket.send_str(event.ljust(1024 + (case == "response_over")))
+        return socket
+
+    app = web.Application()
+    app.router.add_post("/{path:.*}", refresh)
+    app.router.add_get("/{path:.*}", provider)
+    return ProviderServer(app)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "changed",
+        "exact",
+        "request_over",
+        "upload_over",
+        "response_over",
+        "key_allowed",
+        "key_denied",
+        "key_unavailable",
+        "key_redirect",
+    ],
+)
+async def test_ws_listener_dispatch_boundary(
+    ws_upgrade, engine_client, unused_tcp_port, monkeypatch, caplog, case
+):
+    _, handoff, request, file = ws_upgrade
+    events = []
+    prepare = ConversationState.prepare
+
+    async def change_after_scan(state, handler, payload):
+        operation = await prepare(state, handler, payload)
+        file.write_text(file.read_text() + "\n")
+        return operation
+
+    if case == "changed":
+        monkeypatch.setattr(ConversationState, "prepare", change_after_scan)
+
+    server = _ws_gateway(case, handoff, events)
+    await server.start_server(max_field_size=17 * 1024)
+    async with server, ClientSession() as client, asyncio.timeout(10):
+        settings = Settings(
+            max_request_bytes=64 * MEBIBYTE if case in {"exact", "upload_over"} else 1024,
+            grpc_max_receive_message_bytes=65 * MEBIBYTE,
+            max_response_bytes=1024,
+            websocket=WebSocketSettings(
+                enabled=True,
+                port=unused_tcp_port,
+                bindings_file=str(file),
+                gateway_url=f"ws://127.0.0.1:{server.port}",
+            ),
+        )
+        listener = WebSocketListener(
+            settings,
+            engine_client,
+            DoclingClient(settings.docling),
+            NoticePreferencesClient(settings.notice_preferences),
+        )
+        url = f"ws://127.0.0.1:{unused_tcp_port}{request().raw_path}"
+        context = json.dumps(handoff)
+        headers = {
+            "x-neurwerk-ws-context": "{" + context[1:].rjust(64 * 1024 - 1),
+            "Authorization": "Bearer " + "x" * 16384,
+        }
+        try:
+            await listener.start()
+            if case == "exact":
+                malformed = {"Authorization": "Bearer malformed-sentinel" + "x" * 70000}
+                async with client.get(url, headers=malformed) as response:
+                    assert response.status == 400
+                    assert "malformed-sentinel" not in await response.text()
+                    assert "malformed-sentinel" not in caplog.text
+            async with client.ws_connect(url, headers=headers) as socket:
+                create = '{"type":"response.create","model":"example-chat","input":"Jane Doe"}'
+                if case == "upload_over":
+                    # The reader rejects the frame header before the writer finishes.
+                    with suppress(ConnectionError, ClientConnectionError):
+                        await socket.send_str(create.ljust(5 * MEBIBYTE + 1))
+                    reply = await socket.receive()
+                    assert reply.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR}
+                elif case == "request_over":
+                    await socket.send_str(create.ljust(1025))
+                    reply = await socket.receive()
+                    assert reply.type == WSMsgType.CLOSE and reply.data == 1009
+                else:
+                    await socket.send_str(create.ljust(5 * MEBIBYTE if case == "exact" else 1024))
+                    accepted = case in {"exact", "key_allowed"}
+                    expected = "server_error" if accepted else "operation_rejected"
+                    assert (await socket.receive_json())["error"]["code"] == expected
+                    if case == "key_allowed":
+                        await socket.send_str(create)
+                        assert (await socket.receive_json())["error"]["code"] == expected
+        finally:
+            await listener.close()
+    if case == "changed":
+        assert file.read_text().endswith("\n")
+    if case.startswith("key_"):
+        assert events == ["upgrade"] + (
+            ["refresh", "message"] * 2 if case == "key_allowed" else ["refresh"]
+        )
+    elif case in {"exact", "response_over"}:
+        assert events == ["upgrade", "message"]
+    else:
+        assert not events
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"policy_revision": "old"},
+        {"operation_id": "other"},
+        {"provider_id": "other"},
+        {"permissions": ["model:example-chat:invoke"]},
+        {"credential_context_version": "1", "credential_kind": "personal", "credential_id": "key"},
+    ],
+)
+async def test_ws_denies_unbound_context_and_mixed_identity(ws_upgrade, change):
+    admission, handoff, request, _ = ws_upgrade
+    handoff["request_context"].update(change)
+    with pytest.raises(GatewayPolicyError):
+        await admission.accept(request())
+
+
+async def test_ws_denies_forged_or_ambiguous_upgrades(ws_upgrade):
+    admission, handoff, request, _ = ws_upgrade
+    for invalid in (
+        request(method="POST"),
+        request(suffix="?model=other"),
+        request(auth=False),
+        request(("Authorization-Neurwerk", "Bearer platform")),
+        request(("proxy-authorization", "Basic platform")),
+        request(("x-neurwerk-ws-key-proof", "forged")),
+        request(("authorization", "Bearer other")),
+        request(("X-Neurwerk-WS-Context", json.dumps(handoff))),
+    ):
+        with pytest.raises(GatewayPolicyError):
+            await admission.accept(invalid)
+    for change in ({"expires_at": 0}, {"app_id": None}, {"permissions": ["llm:invoke"]}):
+        with patch.dict(handoff, change), pytest.raises(GatewayPolicyError):
+            await admission.accept(request())
+
+
+async def test_ws_proxy_requires_bound_key_and_unexpired_proof(ws_upgrade):
+    admission, handoff, request, file = ws_upgrade
+    context = handoff["request_context"]
+    catalog = json.loads(file.read_text())
+    binding = catalog["bindings"]["openai-api"]
+    binding["protocol_profile"] = context["protocol_profile"] = "openai-codex-responses-v1"
+    path = "/backend-api/codex/responses"
+    binding["paths"] = {"forward_proxy:override": path}
+    file.write_text(json.dumps(catalog))
+    headers = dict(request().headers)
+    context["entry_mode"] = "forward_proxy"
+    del context["api_path_prefix"]
+
+    def proxy():
+        return make_mocked_request(
+            "GET", path, headers | {"x-neurwerk-ws-context": json.dumps(handoff)}
+        )
+
+    with pytest.raises(GatewayPolicyError):
+        await admission.accept(proxy())
+    _key_handoff(handoff)
+    connection = await admission.accept(proxy())
+    assert connection.envelope.destination_policy.credential_id == "synthetic-key"
+    with patch.object(time, "time", return_value=connection.expires_at):
+        with pytest.raises(GatewayPolicyError):
+            await admission.revalidate(connection)
+        with pytest.raises(GatewayPolicyError):
+            await admission.accept(proxy())
+    for proof in (None, "invalid"):
+        handoff["key_proof"] = proof
+        with pytest.raises(GatewayPolicyError):
+            await admission.accept(proxy())
 
 
 @pytest.mark.parametrize("pii_enabled", [False, True])

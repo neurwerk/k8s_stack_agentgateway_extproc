@@ -25,6 +25,7 @@ from agentgateway_extproc.models.openai_response import (
     ArgumentsDoneEvent,
     ChatChunk,
     ChatResponse,
+    FailedEvent,
     ItemCoordinate,
     ItemEvent,
     LifecycleEvent,
@@ -40,12 +41,14 @@ from agentgateway_extproc.models.openai_response import (
     ReasoningDoneEvent,
     RefusalDoneEvent,
     ResponsesResponse,
+    StreamError,
     SummaryDeltaEvent,
     SummaryDoneEvent,
     SummaryPartEvent,
     TextDeltaEvent,
     TextDoneEvent,
     ToolDelta,
+    WebSocketError,
 )
 
 if TYPE_CHECKING:
@@ -55,6 +58,17 @@ if TYPE_CHECKING:
 def _unique(values: list[int] | list[str]) -> None:
     if len(values) != len(set(values)):
         raise InvalidReversalError("duplicate response coordinate")
+
+
+def _public_error(code: str | None) -> dict[str, str]:
+    if code == "previous_response_not_found":
+        return {
+            "type": "invalid_request_error",
+            "code": "previous_response_not_found",
+            "message": "Previous response unavailable. Resubmit the full input history.",
+            "param": "previous_response_id",
+        }
+    return {"type": "server_error", "code": "server_error", "message": "Provider request failed."}
 
 
 def _arguments(value: str) -> None:
@@ -69,11 +83,15 @@ def _complete_item(item: OutputItem) -> None:
         _arguments(item.arguments)
 
 
-def _complete_response(response: ResponsesResponse) -> None:
+def _complete_response(response: ResponsesResponse, *, incomplete_item: bool = False) -> None:
     if response.status not in {"completed", "incomplete"} or (
         (response.status == "incomplete") != (response.incomplete_details is not None)
     ):
         raise InvalidReversalError("response has no valid protocol completion")
+    if response.status == "completed" and (
+        incomplete_item or any(item.status == "incomplete" for item in response.output)
+    ):
+        raise InvalidReversalError("completed response contains an incomplete item")
     _unique([item.id for item in response.output])
     for item in response.output:
         _complete_item(item)
@@ -117,7 +135,7 @@ class _Arguments:
             raise InvalidReversalError("function arguments continued after completion")
         self.fragments.append(value)
 
-    def finish(self, snapshot: str | None = None) -> None:
+    def finish(self, snapshot: str | None = None, *, validate: bool = True) -> None:
         if self.digest is not None:
             raise InvalidReversalError("duplicate function argument completion")
         value = "".join(self.fragments)
@@ -125,7 +143,8 @@ class _Arguments:
             if self.fragments and value != snapshot:
                 raise InvalidReversalError("function argument snapshot disagrees")
             value = snapshot
-        _arguments(value)
+        if validate:
+            _arguments(value)
         self.digest = sha256(value.encode()).digest()
         self.fragments.clear()
 
@@ -170,27 +189,35 @@ class _Item:
     summaries: dict[int, _Part] = field(default_factory=dict)
     encrypted_digest: str | None = None
     closed: bool = False
+    incomplete: bool = False
 
-    def check(self, item: OutputItem) -> None:
+    def check(self, item: OutputItem, *, websocket: bool = False) -> None:
         if (item.id, item.type) != (self.initial.id, self.initial.type):
             raise InvalidReversalError("output item identity changed")
-        _complete_item(item)
         if isinstance(item, OutputFunction) and isinstance(self.initial, OutputFunction):
             if (item.call_id, item.name) != (self.initial.call_id, self.initial.name):
                 raise InvalidReversalError("function identity changed")
+            if websocket and item.status == "incomplete":
+                # This item is withheld and can only end in a non-success terminal.
+                return
+        _complete_item(item)
+        if isinstance(item, OutputFunction):
             self.arguments.check(item.arguments)
         elif isinstance(item, OutputMessage):
-            if len(item.content) != len(self.parts) or any(
-                not part.closed for part in self.parts.values()
-            ):
-                raise InvalidReversalError("output item has open content parts")
-            for index, part in enumerate(item.content):
-                state = self.parts[index]
-                if state.kind != part.type:
-                    raise InvalidReversalError("output part type changed")
-                state.check(_part_text(part))
+            self._check_message(item)
         elif isinstance(item, OutputReasoning):
             self._check_reasoning(item)
+
+    def _check_message(self, item: OutputMessage) -> None:
+        if len(item.content) != len(self.parts) or any(
+            not part.closed for part in self.parts.values()
+        ):
+            raise InvalidReversalError("output item has open content parts")
+        for index, part in enumerate(item.content):
+            state = self.parts[index]
+            if state.kind != part.type:
+                raise InvalidReversalError("output part type changed")
+            state.check(_part_text(part))
 
     def _check_reasoning(self, item: OutputReasoning) -> None:
         for parts, snapshots in ((self.summaries, item.summary), (self.parts, item.content or [])):
@@ -231,6 +258,7 @@ class OpenAIStreamValidator:
         self.finished_choices: set[int] = set()
         self.tools: dict[tuple[int, int], _ChatTool] = {}
         self.items: dict[int, _Item] = {}
+        self.call_ids: set[str] = set()
         self.sequence = -1
         self.reasoning = ChatReasoningTracker()
         self.reasoning_digests: set[str] = set()
@@ -276,7 +304,63 @@ class OpenAIStreamValidator:
             )
             self._chat(chunk)
         else:
-            self._responses(event, payload)
+            self._responses(event.event, payload)
+
+    def accept_websocket(
+        self, payload: dict[str, object], *, previous_response_id: str | None
+    ) -> dict[str, object] | None:
+        """Validate one native event, replacing failures with content-free envelopes."""
+        if self.terminal:
+            raise InvalidReversalError("data after protocol completion")
+        if payload.get("type") == "error":
+            if "error" in payload:
+                error = WebSocketError.model_validate(payload)
+                code = error.error.code
+                sequence = error.sequence_number
+            else:
+                flat = StreamError.model_validate(payload)
+                code = flat.code
+                sequence = flat.sequence_number
+            if sequence is not None:
+                self._advance(sequence)
+            self.terminal = True
+            return {"type": "error", "error": _public_error(code)}
+
+        # Keep the shared HTTP schema closed to all non-null continuation IDs.
+        response = payload.get("response")
+        if isinstance(response, dict) and "previous_response_id" in response:
+            if response["previous_response_id"] != previous_response_id:
+                raise InvalidReversalError("Responses parent identity changed")
+            payload = {**payload, "response": {**response, "previous_response_id": None}}
+        if payload.get("type") == "response.failed":
+            return self._without_output(FailedEvent.model_validate(payload))
+        if payload.get("type") == "response.incomplete" and self.call_ids:
+            return self._without_output(LifecycleEvent.model_validate(payload))
+        self._responses("message", payload, websocket=True)
+        return None
+
+    def _without_output(self, event: FailedEvent | LifecycleEvent) -> dict[str, object]:
+        """Discard failed output and truncated calls that can end mid-JSON."""
+        self._advance(event.sequence_number)
+        response = event.response
+        if self.identity != (response.id, response.model, response.created_at):
+            raise InvalidReversalError("Responses identity changed or has no start")
+        safe: dict[str, object] = {
+            "id": response.id,
+            "object": "response",
+            "model": response.model,
+            "created_at": response.created_at,
+            "status": response.status,
+            "output": [],
+        }
+        if isinstance(event, FailedEvent):
+            safe["error"] = _public_error(event.response.error.code)
+        elif response.status == "incomplete" and response.incomplete_details is not None:
+            safe["incomplete_details"] = response.incomplete_details.model_dump()
+        else:
+            raise InvalidReversalError("invalid incomplete Responses terminal")
+        self.terminal = True
+        return {"type": event.type, "sequence_number": self.sequence, "response": safe}
 
     def finish(self) -> None:
         """Transport EOF never substitutes for a complete provider protocol."""
@@ -365,17 +449,22 @@ class OpenAIStreamValidator:
         _check_tool_budget(self._tool_call_count + 1, self.max_tool_calls)
         self._tool_call_count += 1
 
-    def _responses(self, event: SseEvent, payload: object) -> None:
-        parsed = RESPONSES_EVENT.validate_python(payload)
-        if event.event not in {"message", parsed.type} or parsed.sequence_number <= self.sequence:
+    def _advance(self, sequence: int) -> None:
+        if sequence <= self.sequence:
             raise InvalidReversalError("invalid Responses event sequence")
-        self.sequence = parsed.sequence_number
+        self.sequence = sequence
+
+    def _responses(self, event_name: str, payload: object, *, websocket: bool = False) -> None:
+        parsed = RESPONSES_EVENT.validate_python(payload)
+        if event_name not in {"message", parsed.type}:
+            raise InvalidReversalError("invalid Responses event sequence")
+        self._advance(parsed.sequence_number)
         if isinstance(parsed, LifecycleEvent | MetadataEvent):
             self._lifecycle(parsed)
         elif self.identity is None:
             raise InvalidReversalError("Responses stream has no start")
         elif isinstance(parsed, ItemEvent):
-            self._item(parsed)
+            self._item(parsed, websocket=websocket)
         elif isinstance(parsed, ArgumentsDeltaEvent | ArgumentsDoneEvent):
             state = self._get_item(parsed)
             if not isinstance(state.initial, OutputFunction):
@@ -383,7 +472,9 @@ class OpenAIStreamValidator:
             if isinstance(parsed, ArgumentsDeltaEvent):
                 state.arguments.append(parsed.delta)
             else:
-                state.arguments.finish(parsed.arguments)
+                # WS withholds calls until completion. Validate their JSON on
+                # output_item.done, once we know whether generation was truncated.
+                state.arguments.finish(parsed.arguments, validate=not websocket)
         elif isinstance(
             parsed,
             SummaryPartEvent
@@ -418,7 +509,7 @@ class OpenAIStreamValidator:
             return
         if response.status != event.type.removeprefix("response."):
             raise InvalidReversalError("Responses terminal status disagrees")
-        _complete_response(response)
+        _complete_response(response, incomplete_item=any(i.incomplete for i in self.items.values()))
         # Native streams may complete without repeating their already closed items.
         if len(response.output) not in {0, len(self.items)} or any(
             not item.closed for item in self.items.values()
@@ -431,7 +522,7 @@ class OpenAIStreamValidator:
         }
         self.terminal = True
 
-    def _item(self, event: ItemEvent) -> None:
+    def _item(self, event: ItemEvent, *, websocket: bool) -> None:
         item = event.item
         if event.type == "response.output_item.added":
             if event.output_index != len(self.items) or any(
@@ -447,13 +538,17 @@ class OpenAIStreamValidator:
             ):
                 raise InvalidReversalError("output item must start empty")
             if isinstance(item, OutputFunction):
+                if item.call_id in self.call_ids:
+                    raise InvalidReversalError("duplicate function identity")
                 self._admit_tool_call()
+                self.call_ids.add(item.call_id)
             self.items[event.output_index] = _Item(item)
         else:
             state = self.items.get(event.output_index)
             if state is None or state.closed:
                 raise InvalidReversalError("output item has no open start")
-            state.check(item)
+            state.check(item, websocket=websocket)
+            state.incomplete = item.status == "incomplete"
             state.closed = True
 
     def _get_item(self, event: ItemCoordinate) -> _Item:

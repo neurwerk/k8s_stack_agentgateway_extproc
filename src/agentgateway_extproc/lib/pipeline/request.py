@@ -54,6 +54,7 @@ from agentgateway_extproc.models.engine import (
     EngineMessage,
     EngineReply,
     EngineRequest,
+    EngineResponseFunctionOutput,
     EngineResponseMessage,
     EngineResponsesRequest,
     VisualFindings,
@@ -81,11 +82,7 @@ _UNCHECKED_IMAGE_MARKER = "[Image forwarded without privacy inspection]"
 _logger = logging.getLogger(__name__)
 
 
-async def process_request(
-    handler: StreamHandler, client: EngineClient
-) -> ext_proc_pb2.ProcessingResponse:
-    """Validate a request, call the engine, and apply its complete reply."""
-    body = b"".join(handler.request_body_chunks)
+def _check_request_size(handler: StreamHandler, body: bytes) -> None:
     if len(body) > handler.max_request_bytes:
         raise EnginePolicyError(
             "request_too_large",
@@ -99,6 +96,14 @@ async def process_request(
             ),
             correlation_id=handler.correlation_id,
         )
+
+
+async def process_request(
+    handler: StreamHandler, client: EngineClient
+) -> ext_proc_pb2.ProcessingResponse:
+    """Validate a request, call the engine, and apply its complete reply."""
+    body = b"".join(handler.request_body_chunks)
+    _check_request_size(handler, body)
     try:
         payload = strict_json_loads(body.decode("utf-8"))
     except UnicodeDecodeError as exc:
@@ -141,6 +146,78 @@ async def process_request(
         from agentgateway_extproc.lib.pipeline.native_request import process_native_request
 
         return await process_native_request(handler, payload)
+    return cast(
+        ext_proc_pb2.ProcessingResponse, await _inspect_request(handler, client, payload, body)
+    )
+
+
+async def inspect_websocket_request(
+    handler: StreamHandler,
+    payload: dict[str, object],
+    *,
+    inherited_sources: list[str],
+    session_id: str,
+    stream_id: str | None = None,
+) -> dict[str, object]:
+    """Inspect one Responses operation after the socket has verified its envelope."""
+    admission = handler.admission
+    if (
+        admission is None
+        or model_profile(admission).request_kind != "responses"
+        or handler.destination_policy != admission.destination_policy
+        or not 1 <= len(session_id) <= 256
+        or payload.keys() & {"previous_response_id", "stream", "stream_options", "background"}
+    ):
+        raise GatewayPolicyError("invalid_request")
+    try:
+        body = json.dumps(
+            payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        ).encode()
+        _check_request_size(handler, body)
+        _check_tool_outputs(payload)
+        result = await _inspect_request(
+            handler,
+            handler.client,
+            payload,
+            body,
+            session_id=session_id,
+            inherited_sources=inherited_sources,
+            stream_id=stream_id,
+        )
+    except (
+        EnginePolicyError,
+        EngineUnavailableError,
+        InvalidEngineReplyError,
+        GatewayPolicyError,
+    ) as exc:
+        # Do not expose nested HTTP or validation errors to the socket runner.
+        raise exc from None
+    except (ValueError, TypeError, RecursionError):
+        raise GatewayPolicyError("invalid_request") from None
+    if not isinstance(result, dict):
+        # HTTP attachment and validation rejections are never socket payloads.
+        raise GatewayPolicyError("invalid_request")
+    return result
+
+
+async def _inspect_request(
+    handler: StreamHandler,
+    client: EngineClient,
+    payload: object,
+    body: bytes,
+    *,
+    session_id: str | None = None,
+    inherited_sources: list[str] | None = None,
+    stream_id: str | None = None,
+) -> ext_proc_pb2.ProcessingResponse | dict[str, object]:
+    """Apply shared inspection; only HTTP produces a request mutation."""
+    policy = handler.destination_policy
+    if policy is None:
+        raise GatewayPolicyError("permission_denied")
+    websocket = session_id is not None
+    copilot = handler.admission is not None and is_copilot(handler.admission)
+    projection: EngineResponseFunctionOutput | None = None
+    string_input = False
     converted = False
     image_locations: dict[tuple[int, int], str] = {}
     unchecked_image_locations: dict[tuple[int, int], str] = {}
@@ -206,10 +283,20 @@ async def process_request(
                     raise GatewayPolicyError("unsupported_feature")
                 if kind == "responses" and isinstance(payload, dict) and payload.get("background"):
                     raise GatewayPolicyError("unsupported_feature")
-            request = parse_request(
-                payload, kind=kind, controls=getattr(handler, "compatibility", None)
-            )
+            if websocket and copilot:
+                from agentgateway_extproc.lib.pipeline.copilot import parse_text_conversation
+
+                request = parse_text_conversation(payload, "responses")
+                handler.max_tool_calls_per_response = 0
+            else:
+                request = parse_request(
+                    payload,
+                    kind=kind,
+                    controls=None if websocket else getattr(handler, "compatibility", None),
+                )
         except UnsupportedFeatureError as exc:
+            if websocket:
+                raise GatewayPolicyError("unsupported_feature") from None
             _logger.warning(
                 "model request validation failed family=%s reason=%s scope=%s count=%d",
                 model_request_family(payload),
@@ -237,6 +324,8 @@ async def process_request(
                 ),
             )
         except ValidationError as exc:
+            if websocket:
+                raise GatewayPolicyError("invalid_request") from None
             log_model_validation_failure(payload, exc)
             handler.record_dispatch("protocol_failure")
             return immediate_response(
@@ -246,6 +335,8 @@ async def process_request(
                 ),
             )
         except (TypeError, ValueError) as exc:
+            if websocket:
+                raise GatewayPolicyError("invalid_request") from None
             _logger.warning(
                 "model request validation failed family=%s reason=%s scope=%s count=%d",
                 model_request_family(payload),
@@ -269,6 +360,13 @@ async def process_request(
             model_id = handler.request_context.destination_id
             handler.response_api_kind = model_profile(handler.admission).request_kind
             handler.expected_response_format = "sse" if request.stream else "json"
+            if copilot and (
+                request.model != handler.request_context.resolved_model
+                or not handler.request_context.pii_policy.enabled
+                or handler.request_context.pii_policy.observe
+                or handler.request_context.content_tracing_enabled
+            ):
+                raise GatewayPolicyError("permission_denied")
         if model_id not in policy.models:
             return immediate_response(400, '{"error":"unknown model"}')
         handler.text_pii_enabled = (
@@ -277,8 +375,9 @@ async def process_request(
             else bool(policy.models[model_id])
         )
         handler.text_pii_observe = policy.models[model_id] == "observe"
-        handler.mcp_sources = collect_sources(
-            segment.text for segment in extract_request(request).segments
+        handler.mcp_sources = source_union(
+            inherited_sources or (),
+            collect_sources(segment.text for segment in extract_request(request).segments),
         )
         attachments = _model_attachments(request)
         attachment_mode = policy.attachment_modes.get(model_id, "block")
@@ -446,7 +545,8 @@ async def process_request(
             attachments.clear()
             payload = None
         if handler.incomplete_extractions and (
-            bool(request.tools)
+            websocket
+            or bool(request.tools)
             or (
                 _has_structured_chat_format(request)
                 if isinstance(request, EngineChatRequest)
@@ -455,17 +555,29 @@ async def process_request(
         ):
             _clear_request(handler)
             handler.record_dispatch("policy_block")
+            if websocket:
+                raise GatewayPolicyError("permission_denied")
             return immediate_response(
                 422,
                 '{"error":"Document extraction is incomplete; a visible warning cannot '
                 'be included safely in a structured or tool-enabled response."}',
             )
+        if websocket and isinstance(request, EngineResponsesRequest):
+            string_input = isinstance(request.input, str)
+            projection = _inspection_controls(request, stream_id, copilot=copilot)
+            if projection is not None:
+                items = (
+                    [EngineResponseMessage(role="user", content=request.input)]
+                    if isinstance(request.input, str)
+                    else request.input
+                )
+                request = request.model_copy(update={"input": [*items, projection]})
         handler.mcp_sources = source_union(
             handler.mcp_sources,
             collect_sources(segment.text for segment in extract_request(request).segments),
         )
         if not handler.mcp_sources and (
-            unchecked_without_documents
+            (unchecked_without_documents and not websocket)
             or (not handler.text_pii_enabled and not (images and images.protect_faces))
         ):
             await verify_reasoning(handler, request)
@@ -511,13 +623,20 @@ async def process_request(
             handler.response_notice_allowed = handler.admission is None or bool(
                 handler.incomplete_extractions
             )
-            body, alias_changed = _upstream_model_body(handler, body)
             handler.record_dispatch("model_bypass")
+            if websocket:
+                handler.response_structured_json = isinstance(
+                    request, EngineResponsesRequest
+                ) and _has_structured_responses_format(request)
+                return _websocket_body(handler, strict_json_loads(body))
+            body, alias_changed = _upstream_model_body(handler, body)
             return request_mutation(body, {}, converted or alias_changed)
         conversation_id = handler.request_headers.get(
             "x-session-id"
         ) or handler.request_headers.get("x-conversation-id")
-        if converted:
+        if websocket:
+            conversation_id = session_id
+        elif converted:
             conversation_id = None
         if conversation_id is None:
             handler.request_nonce = secrets.token_bytes(32)
@@ -533,13 +652,14 @@ async def process_request(
     if not handler.text_pii_observe and (handler.text_pii_enabled or not handler.mcp_sources):
         request = _literalize_request_placeholders(request)
     try:
-        if converted:
+        if converted or websocket:
             _clear_request(handler)
             if visual_findings is not None:
                 reply = await client.analyze_request(
                     request,
                     session_key,
                     document=True,
+                    stable_placeholders=websocket,
                     text_pii_observe=handler.text_pii_observe,
                     text_pii_enabled=handler.text_pii_enabled,
                     mcp_sources=handler.mcp_sources,
@@ -552,6 +672,7 @@ async def process_request(
                     request,
                     session_key,
                     document=True,
+                    stable_placeholders=websocket,
                     text_pii_observe=handler.text_pii_observe,
                     text_pii_enabled=handler.text_pii_enabled,
                     mcp_sources=handler.mcp_sources,
@@ -568,6 +689,19 @@ async def process_request(
                 destination_model=model_id,
                 correlation_id=handler.correlation_id,
             )
+        if websocket:
+            if reply.decision == "reroute":
+                # HTTP reroute targets do not authorize a private socket route.
+                raise GatewayPolicyError("unsupported_reroute")
+            if reply.decision == "block" or reply.request is None:
+                handler.record_dispatch("policy_block")
+                raise GatewayPolicyError("permission_denied")
+            if copilot:
+                from agentgateway_extproc.lib.pipeline.copilot import copilot_blocked
+
+                if copilot_blocked(handler, reply):
+                    raise GatewayPolicyError("permission_denied")
+            validate_current_scan(request, reply, text_enabled=handler.text_pii_enabled)
         validate_request_mutation(request, reply)
         if handler.restore_placeholders:
             validate_reversal(request, reply)
@@ -655,7 +789,7 @@ async def process_request(
                 raise InvalidEngineReplyError(  # noqa: TRY003
                     "blocked MCP request has no request ID"
                 )
-            body = json.dumps(
+            error_body = json.dumps(
                 {
                     "jsonrpc": "2.0",
                     "id": context.request_id,
@@ -669,7 +803,7 @@ async def process_request(
                 allow_nan=False,
                 separators=(",", ":"),
             )
-            return immediate_response(200, body)
+            return immediate_response(200, error_body)
         if visual_findings is not None:
             return _image_policy_block(handler, detail=message)
         return immediate_response(
@@ -720,6 +854,8 @@ async def process_request(
     )
     if handler.request_context is not None:
         serialized["model"] = handler.request_context.destination_id
+    if projection is not None:
+        _restore_controls(serialized, projection, string_input=string_input)
     if isinstance(request, EngineChatRequest):
         if is_ovh_deepseek(handler.request_context):
             serialized.pop("user", None)
@@ -744,6 +880,8 @@ async def process_request(
             )
         except DocumentError as exc:
             return immediate_response(exc.status, json.dumps({"error": exc.message}))
+    if websocket:
+        return _websocket_body(handler, serialized)
     mutated = json.dumps(
         serialized,
         ensure_ascii=False,
@@ -772,6 +910,135 @@ async def process_request(
         if reply.entities:
             headers["x-pii-entities"] = ",".join(reply.entities)
     return request_mutation(mutated, headers, converted or mutated != body)
+
+
+def validate_current_scan(
+    request: EngineRequest, reply: EngineReply, *, text_enabled: bool
+) -> None:
+    """Require fresh, complete analysis, including source-only policy evaluations."""
+    segments = extract_request(request).segments
+    if (
+        not reply.remote_allowed
+        or reply.analysis.source != "current_request"
+        or reply.analysis.cached_decision_applied
+        or reply.analysis.scan_performed != text_enabled
+        or (text_enabled and reply.analysis.text_leaf_count != len(segments))
+        or (
+            any(row.transformed_count for row in reply.report.rows if row.entity_type != "FACE")
+            and reply.request is not None
+            and extract_request(reply.request).segments == segments
+        )
+    ):
+        raise InvalidEngineReplyError
+
+
+def _check_tool_outputs(data: dict[str, object]) -> None:
+    """Check original and rebuilt result types before analysis and dispatch."""
+    for item in _dict_list(data.get("input")):
+        if item.get("type") == "function_call_output":
+            _reject_tool_media(item.get("output"))
+
+
+def _reject_tool_media(value: object) -> None:
+    """Tool outputs have no attachment converter, even for nested content parts."""
+    if isinstance(value, dict):
+        kind = value.get("type")
+        if isinstance(kind, str) and kind in {
+            "input_image",
+            "input_file",
+            "input_audio",
+            "input_video",
+            "image_url",
+            "file",
+            "image",
+            "audio",
+            "video",
+            "resource",
+            "resource_link",
+        }:
+            raise GatewayPolicyError("unsupported_feature")
+        for child in value.values():
+            _reject_tool_media(child)
+    elif isinstance(value, list):
+        for child in value:
+            _reject_tool_media(child)
+
+
+def _inspection_controls(
+    request: EngineResponsesRequest, stream_id: str | None, *, copilot: bool
+) -> EngineResponseFunctionOutput | None:
+    """Project metadata and immutable control strings into the same local segment scan."""
+    # Copilot's text-only parser leaves only the socket lane to inspect here.
+    shape = {} if copilot else extract_request(request).control_shape()
+    metadata = request.metadata or {}
+    fixed = dict.fromkeys(metadata)
+
+    def collect(value: object) -> None:
+        if isinstance(value, dict):
+            fixed.update(dict.fromkeys(value))
+            for child in value.values():
+                collect(child)
+        elif isinstance(value, list | tuple):
+            for child in value:
+                collect(child)
+        elif isinstance(value, str):
+            fixed[value] = None
+
+    # The shared extractor already covers editable leaves. Check schema enums,
+    # names, JSON argument keys and other free-form controls without changing them.
+    collect(stream_id)
+    for key, value in shape.items():
+        if key not in {"input", "metadata", "model"}:
+            collect(value)
+    for item in _dict_list(shape.get("input")):
+        collect(item.get("id"))
+        collect(item.get("status"))
+        if item.get("type") in {"function_call", "function_call_output"}:
+            for field in ("name", "call_id", "arguments", "output"):
+                collect(item.get(field))
+    if not fixed:
+        return None
+    return EngineResponseFunctionOutput.model_validate(
+        {
+            "type": "function_call_output",
+            "call_id": "inspection",
+            "output": {"fixed": list(fixed), "values": list(metadata.values())},
+        }
+    )
+
+
+def _restore_controls(
+    data: dict[str, object], projection: EngineResponseFunctionOutput, *, string_input: bool
+) -> None:
+    """Remove the local projection; only metadata values may be rewritten."""
+    items = _dict_list(data["input"])
+    output = items.pop()["output"]
+    if (
+        not isinstance(output, dict)
+        or not isinstance(projection.output, dict)
+        or output["fixed"] != projection.output["fixed"]
+    ):
+        raise GatewayPolicyError("permission_denied")
+    data["input"] = items[0]["content"] if string_input else items
+    metadata = data.get("metadata")
+    if isinstance(metadata, dict):
+        if any(len(value) > 512 for value in output["values"]):
+            raise GatewayPolicyError("invalid_request")
+        data["metadata"] = dict(zip(metadata, output["values"], strict=True))
+
+
+def _websocket_body(handler: StreamHandler, data: dict[str, object]) -> dict[str, object]:
+    """A fixed WebSocket route requires the authorized provider name on the wire."""
+    if handler.request_context is None:
+        raise GatewayPolicyError("permission_denied")
+    _check_tool_outputs(data)
+    data["model"] = handler.request_context.resolved_model
+    size = len(
+        json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    )
+    if size > handler.max_transformed_request_bytes:
+        _raise_output_limit(size, handler.max_transformed_request_bytes)
+    return data
 
 
 def _upstream_model_body(handler: StreamHandler, body: bytes) -> tuple[bytes, bool]:

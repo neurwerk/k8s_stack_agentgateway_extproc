@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -155,12 +156,41 @@ class NoticePreferencesSettings(BaseModel):
         return self
 
 
+class WebSocketSettings(BaseModel):
+    """Bound the private Responses listener and pin the gateway origin."""
+
+    enabled: bool = False
+    port: int = Field(default=9001, ge=1, le=65535)
+    bindings_file: str = "/etc/neurwerk/websocket/bindings.json"
+    gateway_url: str = "wss://infra-agentgateway-gateway.infra-agentgateway.svc.cluster.local:8083"
+    max_connections: int = Field(default=32, ge=1)
+    max_concurrent_operations: int = Field(default=4, ge=1)
+    idle_seconds: int = Field(default=300, ge=1)
+    max_lifetime_seconds: int = Field(default=3600, ge=1, le=3600)
+
+    @model_validator(mode="after")
+    def validate_origin(self) -> WebSocketSettings:
+        """Require WSS except for explicit loopback test servers."""
+        url = urlsplit(self.gateway_url)
+        loopback = re.fullmatch(r"ws://(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?/?", self.gateway_url)
+        if (
+            (url.scheme != "wss" and not loopback)
+            or not url.hostname
+            or url.username is not None
+            or url.port == 0
+            or self.gateway_url.rstrip("/") != f"{url.scheme}://{url.netloc}"
+        ):
+            raise ValueError("WebSocket gateway requires a fixed origin")  # noqa: TRY003
+        return self
+
+
 class Settings(BaseSettings):
     """Load adapter configuration from ``EXTPROC_`` environment variables."""
 
     model_config = SettingsConfigDict(env_prefix="EXTPROC_", env_nested_delimiter="__")
 
     engine: EngineSettings = Field(default_factory=EngineSettings)
+    websocket: WebSocketSettings = Field(default_factory=WebSocketSettings)
     compatibility: CompatibilitySettings = Field(default_factory=CompatibilitySettings)
     docling: DoclingSettings = Field(default_factory=DoclingSettings)
     native: NativeSettings = Field(default_factory=NativeSettings)

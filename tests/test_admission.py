@@ -25,9 +25,14 @@ from agentgateway_extproc.lib.docling import DoclingClient
 from agentgateway_extproc.lib.engine.client import EngineClient
 from agentgateway_extproc.lib.native_admission import NATIVE_ADMISSION, NATIVE_PROOF
 from agentgateway_extproc.lib.notice.preferences import DEFAULT_PREFERENCES, NoticePreferencesClient
+from agentgateway_extproc.lib.pipeline.conversation import ConversationState
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
 from agentgateway_extproc.models.admission import AdmissionEnvelope, metadata_from_request
-from agentgateway_extproc.models.exceptions import GatewayPolicyError, TrustedMetadataError
+from agentgateway_extproc.models.exceptions import (
+    GatewayPolicyError,
+    InvalidEngineReplyError,
+    TrustedMetadataError,
+)
 
 from .conftest import (
     MODEL_POLICY,
@@ -84,6 +89,302 @@ async def exchange(client, messages, *, settings=None):
     ]
 
 
+def websocket_handler(admission, engine_client):
+    admission["request_context"]["protocol_profile"] = "openai-responses-v1"
+    handler = StreamHandler(engine_client)
+    handler.admission = AdmissionEnvelope.model_validate(admission)
+    handler.destination_policy = handler.admission.destination_policy
+    handler.request_headers[":path"] = "/bindings/openai-api/v1/responses"
+    return handler
+
+
+async def websocket_events(operation, response_id, *, failed=False, **options):
+    events = stream_events("responses", **options)
+    if not operation.generate or failed:
+        events = [events[0], events[-1]]
+        events[-1]["response"]["output"] = []
+        events[-1]["sequence_number"] = 1
+    if failed:
+        events[-1]["type"] = "response.failed"
+        events[-1]["response"].update(
+            status="failed", error={"code": "server_error", "message": "unavailable"}
+        )
+    output = []
+    for event in events:
+        if "response" in event:
+            event["response"].update(
+                id=response_id, previous_response_id=operation.payload.get("previous_response_id")
+            )
+        if "stream_id" in operation.payload:
+            event["stream_id"] = operation.payload["stream_id"]
+        output.extend(await operation.feed(event))
+    return output
+
+
+async def test_websocket_warmup_and_forks_isolate_verified_history(
+    admission, engine_client, engine_reply
+):
+    state = ConversationState()
+    create: dict[str, object] = {"type": "response.create", "model": "example-chat", "store": False}
+    marker = "<NEURWERK_MCP_SOURCES>MCP_TOOL_SEARCH</NEURWERK_MCP_SOURCES>"
+    original = deepcopy(engine_reply)
+    engine_reply["entities"].insert(0, "MCP_TOOL_SEARCH")
+    engine_reply["entity_counts"]["MCP_TOOL_SEARCH"] = 1
+    engine_reply["applied_actions"].insert(0, "pass")
+    engine_reply["report"]["rows"].insert(
+        0,
+        {
+            "entity_type": "MCP_TOOL_SEARCH",
+            "action": "pass",
+            "detected_count": 1,
+            "transformed_count": 0,
+            "unique_transformed_count": 0,
+        },
+    )
+    lane = "Lane_1.a"
+    engine_reply["analysis"]["text_leaf_count"] = 3
+    engine_reply["request"] = {
+        "model": "test",
+        "instructions": marker + REVERSIBLE_TOKEN,
+        "input": [{"role": "user", "content": ""}, {"role": "user", "content": lane}],
+    }
+    handler = websocket_handler(admission, engine_client)
+    warmup = await state.prepare(
+        handler,
+        create | {"generate": False, "instructions": marker + "Jane Doe", "stream_id": lane},
+    )
+    assert "input" not in warmup.payload
+    assert warmup.payload["generate"] is False and warmup.payload["store"] is False
+    assert "Jane Doe" not in str(warmup.payload) and REVERSIBLE_TOKEN in str(warmup.payload)
+    assert warmup.payload["stream_id"] == lane
+    assert all(event["stream_id"] == lane for event in await websocket_events(warmup, "root"))
+    handler.clear_sensitive_state()
+
+    second = REVERSIBLE_TOKEN.replace("0123456789abcdef", "1111111111111111")
+    engine_reply["analysis"]["text_leaf_count"] = 2
+    engine_reply.update(
+        request={
+            "model": "test",
+            "input": [{"role": "user", "content": second}, {"role": "user", "content": lane}],
+        },
+        reversal={second: "Tom Doe"},
+    )
+    fork = create | {"previous_response_id": "root", "input": "Tom Doe"}
+    handler = websocket_handler(admission, engine_client)
+    child = await state.prepare(handler, fork | {"stream_id": lane})
+    assert child.payload["stream_id"] == lane
+    assert handler.mcp_sources == ["MCP_TOOL_SEARCH"]
+    output = await websocket_events(child, "child")
+    assert "Jane Doe" in str(output) and all(event["stream_id"] == lane for event in output)
+    handler.clear_sensitive_state()
+
+    engine_reply["analysis"]["text_leaf_count"] = 1
+    engine_reply.update(
+        request={"model": "test", "input": REVERSIBLE_TOKEN},
+        reversal={REVERSIBLE_TOKEN: "Jane Doe"},
+    )
+    for previous, expected in (("root", False), ("child", True), (None, False)):
+        if previous is None:
+            engine_reply.update(original)
+        handler = websocket_handler(admission, engine_client)
+        operation = await state.prepare(
+            handler, fork | {"previous_response_id": previous, "input": "Jane Doe"}
+        )
+        assert (second in handler.reversal_map) is expected
+        assert handler.mcp_sources == (["MCP_TOOL_SEARCH"] if previous else [])
+        await websocket_events(operation, f"next-{previous}")
+
+
+@pytest.mark.parametrize("mode", [True, "observe"])
+async def test_websocket_fresh_scans_share_only_verified_root_session(
+    admission, engine_reply, mode
+):
+    admission["destination_policy"]["models"]["example-chat"] = mode
+    state = ConversationState()
+    keys = []
+    engine_reply.update(
+        decision="pass",
+        entities=[],
+        entity_counts={},
+        applied_actions=[],
+        request={"model": "test", "input": "Hello"},
+        report={"rows": []},
+        reversal={},
+    )
+
+    def analyze(request):
+        wire = json.loads(request.content)
+        assert wire["scope"] == "request"
+        if mode is True:
+            assert wire["stable_placeholders"] is True
+        else:
+            assert wire["text_pii_observe"] is True
+            assert "stable_placeholders" not in wire
+        keys.append(request.headers["x-pii-session-key"])
+        return httpx.Response(200, json=segment_reply(engine_reply))
+
+    async with mock_http_session(transport=httpx.MockTransport(analyze)) as http:
+        client = EngineClient(EngineSettings(base_url="https://engine.example.test"), http)
+        for index, previous in enumerate((None, "r0", "r1", "r0", None)):
+            handler = websocket_handler(admission, client)
+            handler.request_headers["x-session-id"] = "untrusted"
+            operation = await state.prepare(
+                handler,
+                {
+                    "type": "response.create",
+                    "model": "example-chat",
+                    "input": "Hello",
+                    "previous_response_id": previous,
+                },
+            )
+            await websocket_events(operation, f"r{index}", text="Hi")
+            handler.clear_sensitive_state()
+    assert len(keys) == 5
+    assert keys[0] == keys[1] == keys[2] == keys[3] != keys[4]
+
+
+async def test_websocket_restores_both_engine_aliases_on_a_clean_turn(
+    admission, engine_client, engine_reply
+):
+    state = ConversationState()
+    create: dict[str, object] = {
+        "type": "response.create",
+        "model": "example-chat",
+        "input": "Jane Doe",
+    }
+    root = await state.prepare(websocket_handler(admission, engine_client), create)
+    await websocket_events(root, "first")
+    fresh = REVERSIBLE_TOKEN.replace("0123456789abcdef", "1111111111111111")
+    engine_reply.update(request={"model": "test", "input": fresh}, reversal={fresh: "Jane Doe"})
+    repeat = await state.prepare(
+        websocket_handler(admission, engine_client), create | {"previous_response_id": "first"}
+    )
+    assert repeat.payload["input"] == fresh
+    await websocket_events(repeat, "second", text=fresh)
+    engine_reply.update(
+        decision="pass",
+        entities=[],
+        entity_counts={},
+        applied_actions=[],
+        request={"model": "test", "input": "Continue"},
+        report={"rows": []},
+        reversal={},
+    )
+    clean = await state.prepare(
+        websocket_handler(admission, engine_client),
+        create | {"previous_response_id": "second", "input": "Continue"},
+    )
+    output = await websocket_events(clean, "third", text=f"{REVERSIBLE_TOKEN} and {fresh}")
+    assert "Jane Doe and Jane Doe" in str(output)
+    assert REVERSIBLE_TOKEN not in str(output) and fresh not in str(output)
+
+
+async def test_websocket_rejects_reference_only_reasoning(admission, engine_client):
+    state = ConversationState()
+    admission["destination_policy"]["models"]["example-chat"] = False
+    reasoning = {"type": "reasoning", "id": "rs-example", "summary": []}
+
+    async def prepare(**fields):
+        return await state.prepare(
+            websocket_handler(admission, engine_client),
+            {"type": "response.create", "model": "example-chat", "input": [reasoning | fields]},
+        )
+
+    with pytest.raises(GatewayPolicyError) as exc:
+        await prepare()
+    assert exc.value.code == "unverified_reasoning"
+    with pytest.raises(GatewayPolicyError):
+        await prepare(content=[{"type": "reasoning_text", "text": " "}], encrypted_content="")
+    readable = [{"type": "summary_text", "text": "Checked the inputs"}]
+    operation = await prepare(summary=readable)
+    assert operation.payload["input"] == [reasoning | {"summary": readable}]
+    with patch.object(engine_client, "reasoning_receipts", new_callable=AsyncMock) as receipts:
+        await prepare(encrypted_content="opaque-responses-state")
+        receipts.assert_awaited_once()
+        assert receipts.await_args is not None and receipts.await_args.kwargs["record"] is False
+
+
+async def test_websocket_rejects_unqualified_provider_model_before_publishing_id(
+    admission, engine_client
+):
+    state = ConversationState()
+    for model in ("example-chat", "provider-chat-2026-01-01", "another-model"):
+        operation = await state.prepare(
+            websocket_handler(admission, engine_client),
+            {"type": "response.create", "model": "example-chat", "input": "Jane Doe"},
+        )
+        event = stream_events("responses")[0]
+        event["response"]["model"] = model
+        with pytest.raises(InvalidEngineReplyError):
+            await operation.feed(event)
+        assert operation.processor.response_id is None
+
+
+async def test_websocket_rejects_changed_scope_policy_and_conflicting_reversal(
+    admission, engine_client, engine_reply
+):
+    state = ConversationState()
+    create: dict[str, object] = {
+        "type": "response.create",
+        "model": "example-chat",
+        "input": "Jane Doe",
+    }
+    root = await state.prepare(websocket_handler(admission, engine_client), create)
+    await websocket_events(root, "root")
+    continuation = create | {"previous_response_id": "root"}
+    for change in (
+        {"principal_id": "different"},
+        {"credential_id": "key", "credential_kind": "personal", "credential_context_version": "1"},
+        {"binding_id": "different"},
+        {"policy_revision": "new"},
+    ):
+        changed = deepcopy(admission)
+        changed["request_context"].update(change)
+        if "principal_id" in change:
+            changed["destination_policy"].update(change)
+        with pytest.raises(GatewayPolicyError):
+            await state.prepare(websocket_handler(changed, engine_client), continuation)
+    engine_reply["analysis"]["policy_version"] = "changed"
+    with pytest.raises(GatewayPolicyError):
+        await state.prepare(websocket_handler(admission, engine_client), continuation)
+    engine_reply["analysis"]["policy_version"] = "test"
+    engine_reply["reversal"][REVERSIBLE_TOKEN] = "Tom Doe"
+    with pytest.raises(InvalidEngineReplyError):
+        await state.prepare(
+            websocket_handler(admission, engine_client), continuation | {"input": "Tom Doe"}
+        )
+
+
+async def test_websocket_only_accepts_results_for_distinct_verified_calls(admission, engine_client):
+    state = ConversationState()
+    admission["destination_policy"]["models"]["example-chat"] = False
+    create = {"type": "response.create", "model": "example-chat", "input": "Hello"}
+
+    async def prepare(**fields):
+        return await state.prepare(websocket_handler(admission, engine_client), create | fields)
+
+    await websocket_events(await prepare(), "failed", failed=True)
+    with pytest.raises(GatewayPolicyError):
+        await prepare(previous_response_id="failed")
+    await websocket_events(await prepare(), "tools", tools=True, tool_count=2, text="lookup")
+    results = [
+        {"type": "function_call_output", "call_id": f"call-{index}", "output": "ok"}
+        for index in (1, 0)
+    ]
+    for items in (results * 2, [results[0]], [results[0] | {"call_id": "other"}, results[1]]):
+        with pytest.raises(GatewayPolicyError):
+            await prepare(previous_response_id="tools", input=items)
+    child = await prepare(previous_response_id="tools", input=results)
+    await websocket_events(child, "child", text="done")
+    with pytest.raises(GatewayPolicyError):
+        await prepare(previous_response_id="child", input=results)
+    call = {"type": "function_call", "name": "lookup", "call_id": "call-1", "arguments": "{}"}
+    with pytest.raises(GatewayPolicyError):
+        await prepare(input=[call, results[0], call, results[0]])
+    history = await prepare(input=[call, results[0]])
+    assert history.payload["input"] == [call, results[0]]
+
+
 @pytest.mark.parametrize("responses", [False, True])
 async def test_canonical_source_selector_and_session_ignore_spoofed_hints(
     admission, engine_reply, responses
@@ -131,6 +432,7 @@ async def test_canonical_source_selector_and_session_ignore_spoofed_hints(
         "example-chat",
         "second-chat",
     ]
+    assert all("stable_placeholders" not in wire for wire, _ in calls)
     assert calls[0][1] == calls[1][1]
     assert calls[0][1] != calls[2][1]
 

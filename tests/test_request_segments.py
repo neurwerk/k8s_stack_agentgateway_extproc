@@ -2,6 +2,7 @@
 
 import json
 
+import httpx
 import pytest
 from neurwerk_request_segments import (
     CompatibilitySettings,
@@ -13,13 +14,184 @@ from neurwerk_request_segments import (
 )
 from pydantic import ValidationError
 
-from agentgateway_extproc.config.settings import Settings
+from agentgateway_extproc.config.settings import EngineSettings, Settings
+from agentgateway_extproc.lib.engine.client import EngineClient
+from agentgateway_extproc.lib.pipeline.conversation import ConversationState
 from agentgateway_extproc.lib.pipeline.guard import inject_guard_instruction
-from agentgateway_extproc.lib.pipeline.request import _converted_request
+from agentgateway_extproc.lib.pipeline.mcp_sources import source_marker
+from agentgateway_extproc.lib.pipeline.request import _converted_request, inspect_websocket_request
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
+from agentgateway_extproc.models.admission import AdmissionEnvelope
 from agentgateway_extproc.models.engine import EngineChatRequest, EngineReply
+from agentgateway_extproc.models.exceptions import GatewayPolicyError, InvalidEngineReplyError
 
-from .conftest import REVERSIBLE_TOKEN, body_request, header_request
+from .conftest import REVERSIBLE_TOKEN, body_request, header_request, mock_http_session
+from .test_admission import admission as admission
+
+
+def _socket_handler(client, admission, profile="openai-responses-v1"):
+    admission["request_context"]["protocol_profile"] = profile
+    handler = StreamHandler(client)
+    handler.admission = AdmissionEnvelope.model_validate(admission)
+    handler.destination_policy = handler.admission.destination_policy
+    handler.request_headers = {":path": "/v1/responses", "x-session-id": "untrusted"}
+    return handler
+
+
+@pytest.mark.parametrize(
+    "scan,profile,output",
+    [
+        ("complete", "openai-responses-v1", "result"),
+        ("complete", "openai-codex-responses-v1", [{"type": "input_text", "text": "result"}]),
+        ("complete", "openai-responses-v1", {"nested": [{"type": "ticket", "value": "result"}]}),
+        ("immutable", "openai-responses-v1", "result"),
+        ("lane", "openai-responses-v1", "result"),
+        ("incomplete", "openai-responses-v1", "result"),
+        ("failed", "openai-responses-v1", "result"),
+    ],
+)
+async def test_socket_requires_full_scan_and_rebuilds_metadata(
+    admission, engine_reply, scan, profile, output
+):
+    payload: dict[str, object] = {
+        "model": "example-chat",
+        "instructions": "Inspect",
+        "metadata": {"contact": "support" if scan == "immutable" else "Jane Doe"},
+        "tools": [
+            {
+                "type": "function",
+                "name": "lookup",
+                "description": "Find person",
+                "parameters": {"properties": {"name": {"enum": ["approved"]}}},
+            }
+        ],
+        "input": [
+            {"role": "user", "id": "Jane Doe" if scan == "immutable" else "msg-1", "content": "Hi"},
+            {
+                "type": "function_call",
+                "id": "fc-1",
+                "name": "lookup",
+                "call_id": "c1",
+                "arguments": '{"name":"query"}',
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "c1",
+                "status": "completed",
+                "output": output,
+            },
+            {
+                "type": "reasoning",
+                "id": "rs-1",
+                "summary": [{"type": "summary_text", "text": "Found a match"}],
+            },
+        ],
+    }
+
+    lane = "Jane.Doe" if scan == "lane" else "lane-1"
+    sensitive = lane if scan == "lane" else "Jane Doe"
+
+    def analyze(request):
+        wire = json.loads(request.content)
+        assert wire["scope"] == "request"
+        texts = {segment["text"] for segment in wire["segments"]}
+        assert lane in texts
+        if scan == "lane":
+            assert texts == {"", lane}
+        else:
+            assert {"Inspect", "Jane Doe", "Find person", "approved", "query", "result"} <= texts
+            assert {"fc-1", "completed", "rs-1"} <= texts
+        if scan == "failed":
+            return httpx.Response(503, json={"error": "sensitive upstream detail"})
+        engine_reply.pop("request")
+        engine_reply["api_version"] = "v2"
+        engine_reply["reversal"] = {REVERSIBLE_TOKEN: sensitive}
+        engine_reply["analysis"]["text_leaf_count"] = len(wire["segments"]) - int(
+            scan == "incomplete"
+        )
+        engine_reply["segments"] = [
+            {**segment, "text": segment["text"].replace(sensitive, REVERSIBLE_TOKEN)}
+            for segment in wire["segments"]
+        ]
+        return httpx.Response(200, json=engine_reply)
+
+    async with mock_http_session(transport=httpx.MockTransport(analyze)) as http:
+        client = EngineClient(EngineSettings(base_url="https://engine.example.test"), http)
+        handler = _socket_handler(client, admission, profile)
+        if scan == "lane":
+            payload = {"model": "example-chat", "generate": False}
+        operation = ConversationState().prepare(
+            handler, payload | {"type": "response.create", "stream_id": lane}
+        )
+        if scan in {"immutable", "lane"}:
+            with pytest.raises(GatewayPolicyError) as denied:
+                await operation
+            assert denied.value.code == "permission_denied"
+            return
+        if scan != "complete":
+            with pytest.raises(InvalidEngineReplyError) as error:
+                await operation
+            assert error.value.__cause__ is None
+            assert not handler.reversal_map
+            return
+        approved = (await operation).payload
+    assert approved["stream_id"] == lane
+    assert approved["model"] == "provider-chat"
+    assert approved["metadata"] == {"contact": REVERSIBLE_TOKEN}
+    assert "Jane Doe" not in json.dumps(approved)
+    assert approved["input"] == payload["input"]
+    assert "subagents" in str(approved["instructions"])
+    assert handler.reversal_map == {REVERSIBLE_TOKEN: "Jane Doe"}
+    assert handler.request_stats.analysis.policy_version == "test"
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        [{"type": "input_text", "text": "ok"}, {"type": "input_image", "image_url": "x"}],
+        {"nested": [{"part": {"type": "input_file", "file_id": "x"}}]},
+        {"type": "input_audio", "data": "x"},
+    ],
+)
+async def test_socket_rejects_tool_media_before_scan(admission, source_engine, output):
+    client, calls = source_engine
+    with pytest.raises(GatewayPolicyError) as error:
+        await inspect_websocket_request(
+            _socket_handler(client, admission),
+            {
+                "model": "example-chat",
+                "input": [{"type": "function_call_output", "call_id": "c1", "output": output}],
+            },
+            inherited_sources=["MCP_TOOL_PARENT"],
+            session_id="gateway",
+        )
+    assert error.value.code == "unsupported_feature"
+    assert not calls
+
+
+async def test_socket_enforces_inherited_sources_even_without_text_pii(admission, source_engine):
+    client, calls = source_engine
+    admission["destination_policy"]["models"]["example-chat"] = False
+    payload: dict[str, object] = {
+        "model": "example-chat",
+        "input": source_marker(["MCP_TOOL_CHILD"]),
+    }
+    handler = _socket_handler(client, admission)
+    approved = await inspect_websocket_request(
+        handler, payload, inherited_sources=["MCP_TOOL_PARENT"], session_id="gateway"
+    )
+    assert calls[0]["mcp_sources"] == handler.mcp_sources == ["MCP_TOOL_CHILD", "MCP_TOOL_PARENT"]
+    assert calls[0]["text_pii_enabled"] is False
+    assert "stable_placeholders" not in calls[0]
+    assert "subagents" in str(approved["instructions"])
+    with pytest.raises(GatewayPolicyError):
+        await inspect_websocket_request(
+            _socket_handler(client, admission),
+            payload,
+            inherited_sources=[f"MCP_TOOL_{i}" for i in range(32)],
+            session_id="gateway",
+        )
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("kind", ["chat", "responses", "anthropic", "google"])

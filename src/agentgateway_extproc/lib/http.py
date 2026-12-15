@@ -7,16 +7,33 @@ from collections.abc import Mapping
 
 import aiohttp
 
+from agentgateway_extproc.config.settings import EngineSettings
+
+
+def create_mtls_context(settings: EngineSettings) -> ssl.SSLContext:
+    """Verify server names against the configured CA and present the extProc identity."""
+    if not settings.ca_cert or not settings.client_cert or not settings.client_key:
+        raise ValueError("extProc mTLS requires a CA, client certificate and key")  # noqa: TRY003
+    context = ssl.create_default_context(cafile=settings.ca_cert)
+    context.load_cert_chain(certfile=settings.client_cert, keyfile=settings.client_key)
+    return context
+
 
 async def _single_attempt(
     request: aiohttp.ClientRequest, handler: aiohttp.ClientHandlerType
 ) -> aiohttp.ClientResponse:
     try:
-        return await handler(request)
+        response = await handler(request)
     except (aiohttp.ClientOSError, aiohttp.ServerDisconnectedError):
         # aiohttp would replay these errors for methods such as GET, PUT and DELETE.
         # Some reads here consume results and deletion acknowledgements can be lost.
         raise aiohttp.ClientConnectionError from None
+    # ws_connect does not expose allow_redirects. Stop before aiohttp follows
+    # Location with any part of the private provider handshake.
+    if request.url.scheme in {"ws", "wss"} and response.status != 101:
+        response.close()
+        raise aiohttp.ClientConnectionError
+    return response
 
 
 def create_session(
