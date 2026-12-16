@@ -780,7 +780,6 @@ async def _inspect_request(
         isinstance(request, EngineChatRequest) and _has_structured_chat_format(request)
     ) or (isinstance(request, EngineResponsesRequest) and _has_structured_responses_format(request))
     is_mcp = isinstance(request, EngineMcpRequest)
-    handler.response_notice_allowed = not structured_response and not is_mcp
     handler.response_structured_json = structured_response
     handler.presidio_code = (
         _presidio_code(reply)
@@ -788,7 +787,7 @@ async def _inspect_request(
         and isinstance(request, EngineChatRequest | EngineResponsesRequest)
         else None
     )
-    handler.notice_messages = [] if is_mcp else list(reply.notices.response)
+    set_response_notices(handler, reply)
     handler.reversal_map.update(reply.reversal)
     handler.reversal_entity_prefixes = placeholder_entity_prefixes(handler.reversal_map)
     handler.request_stats = RequestStats(
@@ -924,6 +923,18 @@ async def _inspect_request(
         if reply.entities:
             headers["x-pii-entities"] = ",".join(reply.entities)
     return request_mutation(mutated, headers, converted or mutated != body)
+
+
+def set_response_notices(handler: StreamHandler, reply: EngineReply) -> None:
+    """Apply the same output policy to an HTTP turn and a WebSocket operation."""
+    handler.response_notice_allowed = (
+        handler.response_api_kind in {"chat", "responses"}
+        and not handler.response_structured_json
+        and (handler.admission is None or model_profile(handler.admission).inline_notices)
+    )
+    handler.notice_messages = (
+        list(reply.notices.response) if handler.response_notice_allowed else []
+    )
 
 
 def validate_current_scan(

@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal, cast
 
+from agentgateway_extproc.config.copilot import CLIENT_HEADERS
 from agentgateway_extproc.gen import ext_proc_pb2, shared_envoy_pb2
 from agentgateway_extproc.lib.pipeline.copilot_suggestions import NES_MODEL, SUGGESTION_HOSTS
 from agentgateway_extproc.models.admission import AdmissionEnvelope
@@ -27,13 +28,18 @@ class ModelProfile:
     path: str
     credential_headers: frozenset[str] = frozenset({"authorization"})
     forward_proxy_path: str | None = None
+    # IDEs can consume even plain-text assistant turns as program input.
+    inline_notices: bool = False
 
 
 _PROFILES = {
-    "openai-chat-completions-v1": ModelProfile("chat", "/v1/chat/completions"),
-    "openai-responses-v1": ModelProfile("responses", "/v1/responses"),
+    "openai-chat-completions-v1": ModelProfile("chat", "/v1/chat/completions", inline_notices=True),
+    "openai-responses-v1": ModelProfile("responses", "/v1/responses", inline_notices=True),
     "openai-codex-responses-v1": ModelProfile(
-        "responses", "/v1/responses", forward_proxy_path="/backend-api/codex/responses"
+        "responses",
+        "/v1/responses",
+        forward_proxy_path="/backend-api/codex/responses",
+        inline_notices=True,
     ),
     "anthropic-messages-v1": ModelProfile("anthropic", "/v1/messages", frozenset({"x-api-key"})),
     "google-generate-content-v1": ModelProfile("google", "", frozenset({"x-goog-api-key"})),
@@ -252,30 +258,6 @@ def request_headers(  # noqa: C901
     return headers, removed
 
 
-_IDE_VERSION = r"[0-9]{1,10}(?:\.[0-9]{1,10}){1,3}"
-_CHANNEL = r"-(?:insider|pre|rc)(?:\.[0-9]{1,10})?"
-_COPILOT_CLIENT_HEADERS = {
-    "anthropic-version": r"2023-06-01",
-    "accept": r"(?:application/json|text/event-stream|\*/\*)",
-    "editor-version": (
-        rf"(?i)(?:vscode(?:-insiders)?|visualstudio|vs)/{_IDE_VERSION}"
-        rf"(?:{_CHANNEL}|\+[0-9]{{1,10}}\.[0-9]{{1,10}})?"
-    ),
-    "editor-plugin-version": (
-        rf"(?i)copilot(?:-chat)?/{_IDE_VERSION}(?:{_CHANNEL}|\+[a-f0-9]{{7,40}})?"
-    ),
-    "copilot-language-server-version": rf"{_IDE_VERSION}(?:{_CHANNEL})?",
-    "copilot-integration-id": r"(?:vscode|vs|visualstudio)-chat",
-    "openai-organization": r"github-copilot",
-    "openai-intent": r"copilot-(?:ghost|panel)|conversation-(?:panel|inline|agent)",
-    "x-interaction-type": r"conversation-(?:panel|inline|agent|background|subagent)",
-    "x-github-api-version": r"[0-9]{4}-[0-9]{2}-[0-9]{2}",
-    "x-initiator": r"user|agent",
-    "x-policy-id": r"nil",
-    "x-request-id": r"[A-Fa-f0-9-]{32,36}",
-}
-
-
 def _validate_copilot_origin(items: Iterable[shared_envoy_pb2.HeaderValue], authority: str) -> None:
     """Compare every representation of the inner origin to the fixed, trusted binding."""
     origin = {
@@ -308,7 +290,7 @@ def _copilot_removed_headers(items: Iterable[shared_envoy_pb2.HeaderValue]) -> l
         for item in items
         if item.key.lower() not in transport
         and (
-            (pattern := _COPILOT_CLIENT_HEADERS.get(item.key.lower())) is None
+            (pattern := CLIENT_HEADERS.get(item.key.lower())) is None
             or not re.fullmatch(pattern, header_value(item))
         )
     ]

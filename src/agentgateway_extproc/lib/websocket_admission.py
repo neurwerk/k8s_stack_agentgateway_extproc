@@ -16,10 +16,11 @@ from urllib.parse import urlsplit
 from aiohttp import ClientError, ClientSession, web
 from pydantic import Field
 
+from agentgateway_extproc.config.copilot import CLIENT_HEADERS
 from agentgateway_extproc.config.settings import MEBIBYTE, WebSocketSettings
 from agentgateway_extproc.lib.http import create_session
 from agentgateway_extproc.lib.json_limits import strict_json_loads
-from agentgateway_extproc.lib.pipeline.profiles import _COPILOT_CLIENT_HEADERS, model_profile
+from agentgateway_extproc.lib.pipeline.profiles import model_profile
 from agentgateway_extproc.models.admission import (
     AdmissionContext,
     AdmissionEnvelope,
@@ -156,7 +157,7 @@ def _authorization(request: web.Request, context: AdmissionContext) -> dict[str,
 def _provider_headers(request: web.Request, context: AdmissionContext) -> dict[str, str]:
     headers = _authorization(request, context)
     if context.protocol_profile == "github-copilot-responses-v1":
-        for name, pattern in _COPILOT_CLIENT_HEADERS.items():
+        for name, pattern in CLIENT_HEADERS.items():
             if name in {"accept", "anthropic-version", "x-request-id"}:
                 continue
             value = request.headers.get(name)

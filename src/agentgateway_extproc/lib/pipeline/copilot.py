@@ -12,6 +12,7 @@ from neurwerk_request_segments import parse_request
 from neurwerk_request_segments.native import AnthropicRequest
 from pydantic import BaseModel, ConfigDict, Field
 
+from agentgateway_extproc.config.copilot import ModelCompatibility, model_compatibility
 from agentgateway_extproc.gen import ext_proc_pb2
 from agentgateway_extproc.lib.masking.reversal import placeholder_entity_prefixes
 from agentgateway_extproc.lib.pipeline.copilot_stream import CopilotCompletionStream
@@ -162,21 +163,17 @@ class _Options:
     """Copilot controls outside the shared provider schemas, local to one request."""
 
     tools: FunctionTools | None
+    compatibility: ModelCompatibility
     controls: dict[str, Any] = field(default_factory=dict)
     marks: dict[str, list[int]] = field(default_factory=dict)
     omitted: dict[str, Any] = field(default_factory=dict)
     diagnostic_id: str | None = None
     prediction: bool = False
 
-    def apply_subscription(self, data: dict[str, Any], kind: ModelRequestKind) -> None:
+    def apply_subscription(self, data: dict[str, Any]) -> None:
         """Restore qualified controls and hand the authorized destination to model routing."""
         data.update(self.controls)
-        # These provider versions reject IDE-supplied sampling controls.
-        if (kind, data["model"]) in {
-            ("chat", "claude-sonnet-5"),
-            ("anthropic", "claude-sonnet-5.5"),
-            ("anthropic", "claude-sonnet-5-5"),
-        }:
+        if self.compatibility.omit_sampling:
             for name in ("temperature", "top_p", "top_k"):
                 data.pop(name, None)
         data["model"] = COPILOT_SUBSCRIPTION
@@ -264,7 +261,7 @@ def _messages(payload: dict[str, Any], options: _Options) -> AnthropicRequest:
         thinking = payload.pop("thinking")
         if not isinstance(thinking, dict):
             raise GatewayPolicyError("unsupported_feature")
-        options.controls["thinking"] = _thinking(thinking, options, payload.get("model"))
+        options.controls["thinking"] = _thinking(thinking, options)
     if "output_config" in payload:
         output = payload.pop("output_config")
         if (
@@ -278,7 +275,7 @@ def _messages(payload: dict[str, Any], options: _Options) -> AnthropicRequest:
     return AnthropicRequest.model_validate(payload)
 
 
-def _thinking(value: dict[str, Any], options: _Options, model: object) -> dict[str, Any]:
+def _thinking(value: dict[str, Any], options: _Options) -> dict[str, Any]:
     """Only forward known adaptive settings; inspect optional nested IDE hints locally."""
     if value == {"type": "disabled"}:
         return value
@@ -291,7 +288,7 @@ def _thinking(value: dict[str, Any], options: _Options, model: object) -> dict[s
         result["display"] = value["display"]
     hints = {key: v for key, v in value.items() if key not in result}
     if hints:
-        if model not in ("claude-sonnet-5.5", "claude-sonnet-5-5") or len(hints) > 4:
+        if not options.compatibility.inspect_thinking_hints or len(hints) > 4:
             raise GatewayPolicyError("unsupported_feature")
         _check_hints(hints)
         options.omitted["thinking_hints"] = hints
@@ -376,6 +373,7 @@ async def process_copilot_request(
         _raise_output_limit,
         immediate_response,
         request_mutation,
+        set_response_notices,
         validate_current_scan,
     )
 
@@ -397,7 +395,8 @@ async def process_copilot_request(
     options = _Options(
         FunctionTools(handler.max_tool_calls_per_response)
         if subscription and kind in {"chat", "anthropic"}
-        else None
+        else None,
+        compatibility=model_compatibility(kind, context.resolved_model),
     )
     request = _parse(payload, kind, handler.request_headers[":path"], options)
     if (
@@ -439,16 +438,13 @@ async def process_copilot_request(
     validate_current_scan(original, reply, text_enabled=True, inspection_only=len(protected))
     if not isinstance(reply.request, EngineChatRequest | EngineResponsesRequest | AnthropicRequest):
         raise InvalidEngineReplyError
-    handler.response_notice_allowed = kind == "responses"
-    handler.notice_messages = (
-        list(reply.notices.response) if handler.response_notice_allowed else []
-    )
+    set_response_notices(handler, reply)
     handler.reversal_map.update(reply.reversal)
     handler.reversal_entity_prefixes = placeholder_entity_prefixes(handler.reversal_map)
     handler.request_stats = RequestStats(reply.report, reply.analysis, reply.decision)
     data = _provider_body(handler, reply.request, options)
     if subscription:
-        options.apply_subscription(data, kind)
+        options.apply_subscription(data)
     body = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     if len(body) > handler.max_transformed_request_bytes:
         _raise_output_limit(len(body), handler.max_transformed_request_bytes)
