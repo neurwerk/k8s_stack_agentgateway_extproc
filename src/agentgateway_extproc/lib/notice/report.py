@@ -45,9 +45,6 @@ def render_report(
             "Routing includes a cached policy decision; entity rows describe the current request."
         )
     rerouted = decision == "reroute" and preferences.show_reroutes
-    passed = "Sensitive data was detected and passed through by policy."
-    if any(row.action == "pass" for row in rows) and passed not in alerts and decision != "block":
-        alerts.append(passed)
     if any(row.action == "text-only" for row in rows) and not warnings and decision != "block":
         alerts.append("Images were withheld. Only extracted text was forwarded.")
     scanned = (
@@ -91,6 +88,8 @@ def _scan_sections(
     alerts = list(warnings)
     lines: list[str] = []
     for message in messages:
+        if message == "Sensitive data was detected and passed through by policy.":
+            continue
         if message in {
             "No sensitive data was detected by the configured policy.",
             "Note: Sensitive data in this conversation was anonymized.",
@@ -123,16 +122,16 @@ def _status(
 ) -> str:
     """Only claim a clean scan or protection when the visible evidence supports it."""
     if decision == "block" or any(row.action == "block" for row in rows):
-        return "🔴 Blocked"
+        return "✕ Blocked"
     if rerouted:
-        return "🟠 Rerouted"
-    if has_alerts or any(row.action in {"pass", "text-only"} for row in rows):
-        return "🟠 Warning"
+        return "↪ Rerouted"
+    if has_alerts or any(row.action == "text-only" for row in rows):
+        return "! Warning"
     if scanned:
         if any(row.transformed_count for row in rows):
-            return "🟢 Protected"
-        if decision == "pass" and not rows:
-            return "🟢 OK"
+            return "✓ Protected"
+        if decision == "pass":
+            return "✓ Passed" if rows else "✓ OK"
     return "Report"
 
 

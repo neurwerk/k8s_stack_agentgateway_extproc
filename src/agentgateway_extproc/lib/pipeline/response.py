@@ -523,7 +523,7 @@ def _render_handler_notice(handler: StreamHandler) -> str:
         else []
     )
     if not handler.notice_preferences.notices_enabled:
-        return render_notice(mandatory, status="🟠 Warning")
+        return render_notice(mandatory, status="! Warning")
     safety_messages = handler.safety_notice_messages
     if safety_messages and _image_notice_visible(handler):
         mandatory.extend(safety_messages)
@@ -557,7 +557,7 @@ def _render_handler_notice(handler: StreamHandler) -> str:
             messages=tuple(messages),
             warnings=tuple(mandatory),
         )
-    return render_notice([*messages, *mandatory], status="🟠 Warning")
+    return render_notice([*messages, *mandatory], status="! Warning")
 
 
 def _image_notice_visible(handler: StreamHandler) -> bool:

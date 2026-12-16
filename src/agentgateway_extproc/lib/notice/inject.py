@@ -13,8 +13,13 @@ def notice_title(status: str) -> str:
 def render_notice(messages: list[str], report: str = "", *, status: str) -> str:
     """Keep important messages visible even when the report is collapsed."""
     sections = [message.strip() for message in messages if message.strip()]
+    title = notice_title(status)
     if report := report.strip():
-        sections.append(f"<details>\n<summary>Show details</summary>\n\n{report}\n\n</details>")
+        summary = "Show details" if sections else title
+        details = f"<details>\n<summary>{summary}</summary>\n\n{report}\n\n</details>"
+        if not sections:
+            return f"\n\n---\n{details}"
+        sections.append(details)
     if not sections:
         return ""
-    return f"\n\n---\n**{notice_title(status)}**\n\n" + "\n\n".join(sections)
+    return f"\n\n---\n**{title}**\n\n" + "\n\n".join(sections)

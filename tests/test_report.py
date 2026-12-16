@@ -118,7 +118,9 @@ def test_clean_report_uses_existing_notice_message_without_an_empty_table() -> N
         messages=("No sensitive data was detected by the configured policy.",),
     )
 
-    assert notice.count("PII protection notice — 🟢 OK — powered by neurwerk") == 1
+    assert (
+        notice.count("<summary>PII protection notice — ✓ OK — powered by neurwerk</summary>") == 1
+    )
     assert "No sensitive data was detected by the configured policy." in notice
     assert "general" not in notice
     assert "| Entity |" not in notice
@@ -135,7 +137,7 @@ def test_report_table_is_separated_from_generic_notice_text() -> None:
         messages=("Note: Sensitive data in this conversation was anonymized.",),
     )
 
-    assert "🟢 Protected" in notice
+    assert "✓ Protected" in notice
     assert "anonymized.\n\nPII scan completed in 3.2 seconds." in notice
     assert "| Entity | Request | Response |" in notice
 
