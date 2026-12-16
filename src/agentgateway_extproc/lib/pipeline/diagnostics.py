@@ -247,7 +247,7 @@ def policy_block_message(
         and reply.visual_findings is None
         and handler.notice_preferences.notices_enabled
     ):
-        return notice_title("🔴 Blocked") + ": " + message
+        return notice_title("✕ Blocked") + ": " + message
     return message
 
 
