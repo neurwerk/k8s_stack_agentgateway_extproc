@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from agentgateway_extproc.lib.notice.analysis import render_analysis_notice
-from agentgateway_extproc.lib.notice.inject import render_notice
+from agentgateway_extproc.lib.notice.inject import WARNING_STATUS, render_notice
 from agentgateway_extproc.lib.notice.preferences import DEFAULT_PREFERENCES, NoticePreferences
 from agentgateway_extproc.models.engine import (
     AnalysisMetadata,
@@ -11,6 +11,15 @@ from agentgateway_extproc.models.engine import (
     PIIReportRow,
     VisualFindings,
 )
+
+_ACTION_STATUS = {
+    "reversible_replace": "◈ Tokenized",
+    "encrypt": "◈ Encrypted",
+    "mask": "◈ Masked",
+    "redact": "◈ Redacted",
+    "hash": "◈ Hashed",
+    "replace": "◈ Replaced",
+}
 
 
 def render_report(
@@ -126,10 +135,13 @@ def _status(
     if rerouted:
         return "↪ Rerouted"
     if has_alerts or any(row.action == "text-only" for row in rows):
-        return "! Warning"
+        return WARNING_STATUS
     if scanned:
-        if any(row.transformed_count for row in rows):
-            return "✓ Protected"
+        actions = {row.action for row in rows if row.transformed_count}
+        if len(actions) == 1:
+            return _ACTION_STATUS.get(actions.pop(), "◈ Shielded")
+        if actions:
+            return "◈ Shielded"
         if decision == "pass":
             return "✓ Passed" if rows else "✓ OK"
     return "Report"

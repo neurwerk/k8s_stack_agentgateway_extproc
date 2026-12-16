@@ -137,7 +137,7 @@ def test_report_table_is_separated_from_generic_notice_text() -> None:
         messages=("Note: Sensitive data in this conversation was anonymized.",),
     )
 
-    assert "✓ Protected" in notice
+    assert "◈ Masked" in notice
     assert "anonymized.\n\nPII scan completed in 3.2 seconds." in notice
     assert "| Entity | Request | Response |" in notice
 

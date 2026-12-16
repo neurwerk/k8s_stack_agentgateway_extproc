@@ -57,10 +57,10 @@ def test_invalid_human_placeholder_gets_a_history_safe_marker() -> None:
 
 def test_notice_rendering_omits_empty_messages() -> None:
     """Notice content remains bounded structural metadata until a format selects its target."""
-    notice = render_notice(["Scan failed.", "  "], status="! Warning")
+    notice = render_notice(["Scan failed.", "  "], status="⚠\ufe0e Warning")
     assert (
-        notice
-        == "\n\n---\n**PII protection notice — ! Warning — powered by neurwerk**\n\nScan failed."
+        notice == "\n\n---\n**PII protection notice — ⚠\ufe0e Warning — powered by neurwerk**"
+        "\n\nScan failed."
     )
 
 
