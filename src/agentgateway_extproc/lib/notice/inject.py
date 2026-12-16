@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 NOTICE_HEADING = "PII protection notice"
+WARNING_STATUS = "⚠\ufe0e Warning"
 
 
 def notice_title(status: str) -> str:

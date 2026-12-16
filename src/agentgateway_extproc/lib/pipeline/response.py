@@ -13,7 +13,7 @@ from neurwerk_request_segments.reasoning import CHAT_REASONING_FIELDS
 from agentgateway_extproc.gen import ext_proc_pb2
 from agentgateway_extproc.lib.json_limits import strict_json_loads
 from agentgateway_extproc.lib.masking.reversal import PlaceholderStreamRewriter
-from agentgateway_extproc.lib.notice.inject import render_notice
+from agentgateway_extproc.lib.notice.inject import WARNING_STATUS, render_notice
 from agentgateway_extproc.lib.notice.report import face_status_visible, render_report, row_visible
 from agentgateway_extproc.lib.pipeline.copilot_suggestions import is_nes_route
 from agentgateway_extproc.lib.pipeline.guard import GuardStreamStripper, strip_guard_instruction
@@ -523,7 +523,7 @@ def _render_handler_notice(handler: StreamHandler) -> str:
         else []
     )
     if not handler.notice_preferences.notices_enabled:
-        return render_notice(mandatory, status="! Warning")
+        return render_notice(mandatory, status=WARNING_STATUS)
     safety_messages = handler.safety_notice_messages
     if safety_messages and _image_notice_visible(handler):
         mandatory.extend(safety_messages)
@@ -557,7 +557,7 @@ def _render_handler_notice(handler: StreamHandler) -> str:
             messages=tuple(messages),
             warnings=tuple(mandatory),
         )
-    return render_notice([*messages, *mandatory], status="! Warning")
+    return render_notice([*messages, *mandatory], status=WARNING_STATUS)
 
 
 def _image_notice_visible(handler: StreamHandler) -> bool:
