@@ -8,4 +8,4 @@ AgentGateway owns caller authentication, route admission, provider credentials, 
 - [Development](development/README.md): local checks, source layout, and builds.
 - [Operations](operations/README.md): configuration, health checks, failures, and release ownership.
 
-See the shared [platform architecture](https://github.com/neurwerk/docs/blob/main/dev/architecture/README.md) and [authentication guide](https://github.com/neurwerk/docs/blob/main/dev/authentication/README.md) for the surrounding services.
+See the shared [platform architecture](https://github.com/neurwerk/docs_dev/blob/main/architecture/README.md) and [authentication guide](https://github.com/neurwerk/docs_dev/blob/main/architecture/authentication.md) for the surrounding services.

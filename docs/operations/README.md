@@ -33,7 +33,7 @@ curl --fail --silent --show-error http://127.0.0.1:8000/ready
 curl --fail --silent --show-error http://127.0.0.1:8000/metrics
 ```
 
-`/health` reports process liveness. `/ready` calls the Engine's `/v2/adapter/ready` through the configured mutual-TLS client and returns 503 when unavailable. It does not probe Docling, image inspection, Studio, or a provider. `/metrics` exposes Prometheus counters and timings defined in [metrics.py](../../src/agentgateway_extproc/metrics.py). A successful readiness probe is not an end-to-end inspection test; use the approved gateway acceptance procedure in the shared [authentication guide](https://github.com/neurwerk/docs/blob/main/dev/authentication/README.md).
+`/health` reports process liveness. `/ready` calls the Engine's `/v2/adapter/ready` through the configured mutual-TLS client and returns 503 when unavailable. It does not probe Docling, image inspection, Studio, or a provider. `/metrics` exposes Prometheus counters and timings defined in [metrics.py](../../src/agentgateway_extproc/metrics.py). A successful readiness probe is not an end-to-end inspection test; use the approved gateway acceptance procedure in the shared [authentication guide](https://github.com/neurwerk/docs_dev/blob/main/architecture/authentication.md).
 
 ## Diagnose and recover
 
@@ -46,8 +46,8 @@ curl --fail --silent --show-error http://127.0.0.1:8000/metrics
 | Stream terminates after headers | Correlate the request ID with processor failure phase/reason; committed responses cannot be replaced with a new HTTP error. |
 | Stateful MCP request returns 404 | The controller rejects `Mcp-Session-Id`; use a supported stateless flow. |
 
-Correct configuration through its owning chart and the selected release's recovery path. A restart drains active calls for the configured grace period but cannot recover an interrupted response or its request-local reversal map. Deployment verification and recovery follow the shared [upgrade guide](https://github.com/neurwerk/docs/blob/main/dev/operations/upgrades.md).
+Correct configuration through its owning chart and the selected release's recovery path. A restart drains active calls for the configured grace period but cannot recover an interrupted response or its request-local reversal map. Deployment verification and recovery follow the shared [upgrade guide](https://github.com/neurwerk/docs_dev/blob/main/operations/upgrades.md).
 
 ## Image publication
 
-The [release workflow](../../.github/workflows/build-push.yaml) runs quality checks on pull requests and main. Version tags additionally validate the declared package version, publish the `linux/amd64` image, verify its digest and source revision, and publish release notes. Follow the shared [image-release procedure](https://github.com/neurwerk/docs/blob/main/dev/operations/image-releases.md) for publication and deployment-pin changes; publishing this image does not deploy it.
+The [release workflow](../../.github/workflows/build-push.yaml) runs quality checks on pull requests and main. Version tags additionally validate the declared package version, publish the `linux/amd64` image, verify its digest and source revision, and publish release notes. Follow the shared [image-release procedure](https://github.com/neurwerk/docs_dev/blob/main/operations/image-releases.md) for publication and deployment-pin changes; publishing this image does not deploy it.
