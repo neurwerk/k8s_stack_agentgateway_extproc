@@ -5,21 +5,133 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import ssl
+import subprocess
 from threading import Event
 
+import aiohttp
 import grpc
 import grpc.aio
+import pytest
 
-from agentgateway_extproc.config.settings import MEBIBYTE, NativeSettings, Settings
+from agentgateway_extproc.config.settings import (
+    MEBIBYTE,
+    EngineSettings,
+    NativeSettings,
+    Settings,
+    WebSocketSettings,
+)
+from agentgateway_extproc.controllers.websocket import WebSocketListener
 from agentgateway_extproc.gen import ext_proc_pb2_grpc
+from agentgateway_extproc.lib import gateway_tls
+from agentgateway_extproc.lib.docling import DoclingClient
 from agentgateway_extproc.lib.native_admission import NATIVE_ADMISSION, NATIVE_PROOF, NativeRequest
+from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
 from agentgateway_extproc.main import create_grpc_server
 
 from .conftest import body_request, header_request
 
 
+@pytest.fixture(scope="module")
+def certificates(tmp_path_factory):
+    root = tmp_path_factory.mktemp("gateway")
+
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=root, capture_output=True, check=True)
+
+    new = ("req", "-new", "-nodes", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1")
+    openssl(
+        *new, "-x509", "-days", "1", "-subj", "/CN=test-ca", "-keyout", "ca.key", "-out", "ca.crt"
+    )
+    for name in ("tls", "infra-agentgateway-extproc-client", "other-workload"):
+        purpose = "serverAuth\nsubjectAltName=IP:127.0.0.1" if name == "tls" else "clientAuth"
+        (root / "ext").write_text(f"basicConstraints=CA:FALSE\nextendedKeyUsage={purpose}\n")
+        openssl(*new, "-subj", f"/CN={name}", "-keyout", f"{name}.key", "-out", "req.csr")
+        openssl(
+            "x509",
+            "-req",
+            "-in",
+            "req.csr",
+            "-CA",
+            "ca.crt",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            "ext",
+            "-out",
+            f"{name}.crt",
+        )
+    return root
+
+
+@pytest.fixture
+def ingress(certificates, monkeypatch):
+    monkeypatch.setattr(gateway_tls, "_TLS", certificates)
+    return certificates
+
+
+def _client_credentials(root, name="infra-agentgateway-extproc-client"):
+    return grpc.ssl_channel_credentials(
+        (root / "ca.crt").read_bytes(),
+        (root / f"{name}.key").read_bytes() if name else None,
+        (root / f"{name}.crt").read_bytes() if name else None,
+    )
+
+
+async def test_ingress_rejects_missing_and_unrelated_peer(ingress, engine_client, unused_tcp_port):
+    settings = Settings(
+        engine=EngineSettings(
+            ca_cert=str(ingress / "ca.crt"),
+            client_cert=str(ingress / "other-workload.crt"),
+            client_key=str(ingress / "other-workload.key"),
+        ),
+        websocket=WebSocketSettings(enabled=True, port=unused_tcp_port),
+    )
+    server = create_grpc_server(settings, engine_client)
+    port = server.add_secure_port("127.0.0.1:0", gateway_tls.grpc_credentials())
+    listener = WebSocketListener(
+        settings,
+        engine_client,
+        DoclingClient(settings.docling),
+        NoticePreferencesClient(settings.notice_preferences),
+    )
+    await server.start()
+    try:
+        await listener.start()
+        for name, status in (
+            (None, grpc.StatusCode.UNAVAILABLE),
+            ("other-workload", grpc.StatusCode.PERMISSION_DENIED),
+        ):
+            async with grpc.aio.secure_channel(
+                f"127.0.0.1:{port}", _client_credentials(ingress, name)
+            ) as channel:
+                # The rejection must not require sending a ProcessingRequest.
+                call = ext_proc_pb2_grpc.ExternalProcessorStub(channel).Process(timeout=3)
+                assert await call.code() == status
+        url = f"https://127.0.0.1:{unused_tcp_port}/"
+        async with aiohttp.ClientSession() as client:
+            tls = ssl.create_default_context(cafile=str(ingress / "ca.crt"))
+            with pytest.raises(aiohttp.ClientConnectionError):
+                await client.get(url, ssl=tls)
+            for name, expected in (
+                ("other-workload", 403),
+                ("infra-agentgateway-extproc-client", 400),
+            ):
+                tls = ssl.create_default_context(cafile=str(ingress / "ca.crt"))
+                tls.load_cert_chain(ingress / f"{name}.crt", ingress / f"{name}.key")
+                async with client.get(url, ssl=tls) as response:
+                    # Only the gateway reaches application-level upgrade validation.
+                    assert response.status == expected
+    finally:
+        await listener.close()
+        await server.stop(grace=None)
+
+
 async def test_aio_server_receives_processing_message_above_four_mibibytes(
-    engine_client, caplog, monkeypatch
+    engine_client, caplog, monkeypatch, ingress
 ) -> None:
     settings = Settings(
         grpc_maximum_concurrent_rpcs=4,
@@ -27,10 +139,11 @@ async def test_aio_server_receives_processing_message_above_four_mibibytes(
         native=NativeSettings(enabled=True),
     )
     server = create_grpc_server(settings, engine_client)
-    port = server.add_insecure_port("127.0.0.1:0")
+    port = server.add_secure_port("127.0.0.1:0", gateway_tls.grpc_credentials())
     await server.start()
-    channel = grpc.aio.insecure_channel(
+    channel = grpc.aio.secure_channel(
         f"127.0.0.1:{port}",
+        _client_credentials(ingress),
         options=[
             ("grpc.max_send_message_length", settings.grpc_max_receive_message_bytes),
             ("grpc.max_receive_message_length", settings.grpc_max_receive_message_bytes),

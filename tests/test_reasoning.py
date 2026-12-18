@@ -52,6 +52,7 @@ async def reasoning_engine(engine_reply):
             elif not keys <= state["values"]:
                 return httpx.Response(403)
             return httpx.Response(204)
+        state.setdefault("sessions", []).append(request.headers["x-pii-session-key"])
         state["segments"].extend(wire["segments"])
         reply = deepcopy(engine_reply)
         reply.pop("request")
@@ -101,7 +102,9 @@ def request_messages(admission, kind, payload=None, *, stream=False):
     path = "responses" if kind == "responses" else "chat/completions"
     path = f"/bindings/{admission['request_context']['binding_id']}/v1/{path}"
     return [
-        header_request(headers(**{":path": path}), policy=admission),
+        header_request(
+            headers(**{":path": path, "x-session-id": "reasoning-session"}), policy=admission
+        ),
         body_request(
             json.dumps(payload).encode()
             if payload
@@ -292,6 +295,7 @@ async def test_reasoning_survives_completed_exchange_and_verified_replay(
     )
     assert replies[-1].HasField("request_body")
     assert len(state["receipts"]) == 2
+    assert state["sessions"][0] == state["sessions"][1]
     assert all(
         receipt["policy_version"] == engine_reply["analysis"]["policy_version"]
         for receipt in state["receipts"]
@@ -315,6 +319,54 @@ async def test_reasoning_survives_completed_exchange_and_verified_replay(
     assert "Jane Doe" in wire
     for private in ("opaque-", "signature", "Signed thought", "Signed <REV_", "Alias thought"):
         assert private not in wire + retained
+
+
+@pytest.mark.parametrize("change", ["same", "credential", "account", "conversation", "headerless"])
+async def test_http_inspection_and_replay_require_the_same_account_and_conversation(
+    admission, reasoning_engine, change
+):
+    client, state = reasoning_engine
+    admission["request_context"]["protocol_profile"] = "openai-codex-responses-v1"
+    head = headers(
+        **{":path": "/bindings/openai-api/v1/responses", "chatgpt-account-id": "account-a"}
+    )
+    if change != "headerless":
+        head["x-conversation-id"] = "thread-a"
+    replies = await exchange(
+        client,
+        [
+            header_request(head, policy=admission),
+            body_request(body(responses=True), policy=admission),
+            response_headers("application/json", policy=admission),
+            response_body(
+                json.dumps(response_payload("responses", reasoning=True)).encode(), policy=admission
+            ),
+        ],
+    )
+    reasoning = emitted_reasoning("responses", False, replies)
+    if change == "credential":
+        head["authorization"] += "-other"
+    elif change == "account":
+        head["chatgpt-account-id"] = "account-b"
+    elif change == "conversation":
+        head["x-conversation-id"] = "thread-b"
+    replay = json.dumps(replay_payload("responses", reasoning)).encode()
+    replies = await exchange(
+        client,
+        [header_request(head, policy=admission), body_request(replay, policy=admission)],
+    )
+    if change == "same":
+        assert replies[-1].HasField("request_body")
+        assert state["sessions"][0] == state["sessions"][1]
+        return
+    error = json.loads(replies[-1].immediate_response.body)["error"]
+    assert error["code"] == "unverified_reasoning"
+    assert state["sessions"][0] != state["sessions"][1]
+    if change == "headerless":
+        assert not state["receipts"]
+    else:
+        recorded, checked = state["receipts"]
+        assert recorded["scope"] != checked["scope"]
 
 
 @pytest.mark.parametrize("stream", [False, True])

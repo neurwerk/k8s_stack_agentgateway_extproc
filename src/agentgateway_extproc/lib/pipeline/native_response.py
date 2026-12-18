@@ -16,6 +16,7 @@ from neurwerk_request_segments.native import (
 )
 from pydantic import Field, TypeAdapter
 
+from agentgateway_extproc.config.copilot import MESSAGES_METADATA, model_compatibility
 from agentgateway_extproc.lib.json_limits import strict_json_loads
 from agentgateway_extproc.lib.masking.reversal import PlaceholderStreamRewriter
 from agentgateway_extproc.lib.pipeline.copilot_tools import MAX_ARGUMENT_CHARS
@@ -275,6 +276,7 @@ def process_native_json(handler: StreamHandler, text: str) -> str:
         response = AnthropicResponse.model_validate(raw)
         if response.stop_reason is None:
             raise InvalidReversalError("incomplete native message")
+        handler.response_incomplete = response.stop_reason in {"max_tokens", "refusal"}
         data = response.model_dump(exclude_unset=True)
         blocks = data.pop("content")
         _control(data)
@@ -284,6 +286,9 @@ def process_native_json(handler: StreamHandler, text: str) -> str:
     else:
         response = GoogleResponse.model_validate(raw)
         _validate_google(response, complete=True)
+        handler.response_incomplete = not response.candidates or any(
+            candidate.finishReason != "STOP" for candidate in response.candidates
+        )
         data = response.model_dump(exclude_unset=True)
         for candidate in data.get("candidates", []):
             for part in (candidate.get("content") or {}).get("parts", []):
@@ -342,6 +347,12 @@ class NativeSseProcessor:
         """Keep response state bounded by the stream's existing decoded-byte budget."""
         self.handler = handler
         self.decoder = SseDecoder()
+        self.copilot_messages = (
+            handler.request_context is not None
+            and handler.request_context.protocol_profile == "github-copilot-messages-v1"
+        )
+        if self.copilot_messages and handler.function_tools is None:
+            raise InvalidReversalError("missing Copilot tool policy")
         self.started = False
         self.terminal = False
         self.message_delta = False
@@ -366,7 +377,7 @@ class NativeSseProcessor:
         for event in self.decoder.feed(text, final=final):
             if not event.data:
                 # Comments are transport keepalives, never forward opaque diagnostic values.
-                if self.handler.function_tools and any(name for name, _ in event.lines):
+                if self.copilot_messages and any(name for name, _ in event.lines):
                     raise InvalidReversalError("empty Copilot event")
                 continue
             if (
@@ -389,13 +400,14 @@ class NativeSseProcessor:
         return "".join(output)
 
     def _messages_event(self, event: SseEvent) -> list[str]:
-        if self.handler.function_tools and event.data == "[DONE]":
-            if event.lines != [("data", "[DONE]")] or not self.terminal or self.trailing_done:
+        if self.copilot_messages and event.data == "[DONE]":
+            # SSE's default "message" event can also be named explicitly.
+            if event.event != "message" or not self.terminal or self.trailing_done:
                 raise InvalidReversalError("invalid Copilot terminal")
             self.trailing_done = True
             return []
         raw = strict_json_loads(event.data)
-        if self.handler.function_tools and not self._copilot_event(event, raw):
+        if self.copilot_messages and not self._copilot_event(event, raw):
             return []
         rendered = self._anthropic(event, raw)
         if not self.tool_schemas:
@@ -423,26 +435,18 @@ class NativeSseProcessor:
         if kind in {"message_start", "message_delta", "message_stop"}:
             self._strip_metadata(raw, DeltaUsage)
         if kind == "message_delta" and isinstance(delta := raw.get("delta"), dict):
-            delta.pop("stop_details", None)
+            # Strip only reviewed metadata. StopDelta rejects content, errors, unknown
+            # extensions and missing stop reasons before any pending tool can be released.
+            self._strip_metadata(delta)
         return True
 
     @staticmethod
     def _strip_metadata(
-        data: dict[str, Any], usage_type: type[AnthropicUsage | DeltaUsage]
+        data: dict[str, Any], usage_type: type[AnthropicUsage | DeltaUsage] | None = None
     ) -> None:
-        for key in (
-            "copilot_usage",
-            "copilot_annotations",
-            "request_id",
-            "container",
-            "context_management",
-            "model_context_window",
-            "stop_details",
-            "metadata",
-            "service_tier",
-        ):
+        for key in MESSAGES_METADATA:
             data.pop(key, None)
-        if isinstance(usage := data.get("usage"), dict):
+        if usage_type is not None and isinstance(usage := data.get("usage"), dict):
             data["usage"] = {k: v for k, v in usage.items() if k in usage_type.model_fields}
 
     def _copilot_start(self, message: dict[str, Any]) -> None:
@@ -450,7 +454,7 @@ class NativeSseProcessor:
         if context is None:
             raise InvalidReversalError
         requested = context.resolved_model
-        if (requested, message.get("model")) == ("claude-sonnet-5.5", "claude-sonnet-5-5"):
+        if message.get("model") in model_compatibility("anthropic", requested).response_aliases:
             message["model"] = requested
         if message.get("model") != requested:
             raise InvalidReversalError
@@ -626,6 +630,7 @@ class NativeSseProcessor:
             ):
                 raise InvalidReversalError("tool completion does not match calls")
             self.message_delta = True
+            self.handler.response_incomplete = parsed.delta.stop_reason in {"max_tokens", "refusal"}
             _control(data)
         elif isinstance(parsed, MessageStop):
             if not self.message_delta or self.blocks:
@@ -657,6 +662,7 @@ class NativeSseProcessor:
                     call = part["functionCall"]
                     call["args"] = _restore_values(self.handler, call["args"])
             if candidate.finishReason is not None:
+                self.handler.response_incomplete |= candidate.finishReason != "STOP"
                 self.finished.add(index)
                 for key in set(self.rewriters) | set(self.guards):
                     if key[0] == index:
@@ -669,6 +675,7 @@ class NativeSseProcessor:
         if parsed.promptFeedback and parsed.promptFeedback.blockReason:
             if self.candidates:
                 raise InvalidReversalError("conflicting native block response")
+            self.handler.response_incomplete = True
             self.terminal = True
         _google_controls(data)
         event.replace_data(_dump(data))

@@ -12,7 +12,6 @@ from neurwerk_request_segments import extract_request, parse_request
 from agentgateway_extproc.config.settings import EngineSettings, Settings
 from agentgateway_extproc.controllers.grpc_servicer import ExtProcServicer
 from agentgateway_extproc.lib.engine.client import EngineClient
-from agentgateway_extproc.lib.notice.inject import NOTICE_HEADING
 from agentgateway_extproc.lib.pipeline.copilot_stream import CopilotCompletionStream
 from agentgateway_extproc.lib.pipeline.guard import GUARD_INSTRUCTION
 from agentgateway_extproc.lib.pipeline.mcp_sources import source_marker
@@ -46,7 +45,7 @@ CREDENTIAL = "provider-credential-sentinel"
 @pytest.fixture(params=["anthropic", "google"])
 def native(request):
     kind = request.param
-    admission = json.loads((FIXTURES / "admission-v6.json").read_text())
+    admission = json.loads((FIXTURES / "admission-v7.json").read_text())
     context = admission["request_context"]
     context.update(
         entry_mode="forward_proxy",
@@ -720,13 +719,14 @@ async def test_native_api_mount_keeps_upstream_path_rewrite_with_gateway(
 
 
 def copilot_route(kind):
-    admission = json.loads((FIXTURES / "admission-v6.json").read_text())
+    admission = json.loads((FIXTURES / "admission-v7.json").read_text())
     admission["request_context"].update(
         entry_mode="forward_proxy",
         provider_id="github-copilot",
         upstream_authority="api.githubcopilot.com",
         binding_id=f"copilot-{kind}",
         protocol_profile=f"github-copilot-{kind}-v1",
+        identity_source="neurwerk-api-key",
         credential_context_version="1",
         credential_id="synthetic-key-id",
         credential_kind="personal",
@@ -1047,7 +1047,7 @@ async def test_subscription_messages_lifecycle(failure, native_engine):
     events[0]["message"].update(
         model="wrong" if failure == "model" else "claude-sonnet-5-5", metadata={"x": "opaque"}
     )
-    events[-2]["delta"]["stop_details"] = {"x": "opaque"}
+    events[-2]["delta"].update(stop_details={"x": "opaque"}, metadata={"id": "opaque"})
     if failure == "history":
         events[6]["content_block"]["id"] = "call-1"
     if failure == "schema":
@@ -1087,7 +1087,7 @@ async def test_subscription_messages_lifecycle(failure, native_engine):
         with pytest.raises(InvalidReversalError):
             await stream_part(handler, admission, b"", final=True)
         return
-    end = sse_bytes("anthropic", events[-1:]) + b"data: [DONE]\n\n"
+    end = sse_bytes("anthropic", events[-1:]) + b"event: message\ndata: [DONE]\n\n"
     assert not await stream_part(handler, admission, end)
     if failure == "duplicate_end":
         with pytest.raises(InvalidReversalError):
@@ -1451,13 +1451,7 @@ async def test_copilot_text_conversations_preserve_wire_model_and_response(kind,
     )
     assert res is not None
     restored = json.loads(res.response_body.response.body_mutation.streamed_response.body)
-    if kind == "responses":
-        part = restored["output"][0]["content"][0]
-        assert part["text"].count(NOTICE_HEADING) == 1
-        part["text"], _, notice = part["text"].partition(f"\n\n---\n**{NOTICE_HEADING}")
-        assert "| Entity | Request | Response |" in notice
-        assert "| Person |" in notice and "1 restored" in notice
-        assert "Jane Doe" not in notice
+    # The IDE must get the restored provider response without appended Markdown.
     assert restored == json.loads(response)
 
 
@@ -1497,7 +1491,7 @@ async def test_copilot_socket_protects_text_and_denies_provider_tools(engine_cli
         inherited_sources=[],
         session_id="gateway",
     )
-    assert approved["input"] == REVERSIBLE_TOKEN and handler.response_notice_allowed
+    assert approved["input"] == REVERSIBLE_TOKEN and not handler.response_notice_allowed
     processor = WebSocketResponseProcessor(handler, previous_response_id=None)
     with pytest.raises(InvalidReversalError, match="tool call limit"):
         for event in openai_stream_events("responses", tools=True):
@@ -1536,7 +1530,7 @@ async def test_copilot_socket_subscription_scan(case, native_engine, engine_repl
     if case == "covered":
         approved = await operation
         assert approved["model"] == payload["model"] and approved["input"] == REVERSIBLE_TOKEN
-        assert handler.response_notice_allowed
+        assert not handler.response_notice_allowed
         assert calls[0]["destination_model"] == COPILOT_SUBSCRIPTION
         assert calls[0]["stable_placeholders"] and calls[0]["scope"] == "request"
         assert {lane, payload["model"]} <= {item["text"] for item in calls[0]["segments"]}

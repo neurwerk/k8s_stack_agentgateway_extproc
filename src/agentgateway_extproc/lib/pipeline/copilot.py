@@ -12,6 +12,7 @@ from neurwerk_request_segments import parse_request
 from neurwerk_request_segments.native import AnthropicRequest
 from pydantic import BaseModel, ConfigDict, Field
 
+from agentgateway_extproc.config.copilot import ModelCompatibility, model_compatibility
 from agentgateway_extproc.gen import ext_proc_pb2
 from agentgateway_extproc.lib.masking.reversal import placeholder_entity_prefixes
 from agentgateway_extproc.lib.pipeline.copilot_stream import CopilotCompletionStream
@@ -44,6 +45,7 @@ from agentgateway_extproc.models.engine import (
     EngineResponsesRequest,
 )
 from agentgateway_extproc.models.exceptions import GatewayPolicyError, InvalidEngineReplyError
+from agentgateway_extproc.models.openai_response import CopilotPromptCache, valid_copilot_headers
 from agentgateway_extproc.models.types import RequestStats
 
 if TYPE_CHECKING:
@@ -93,24 +95,96 @@ def _inline_projection(payload: object, model: str) -> EngineChatRequest:
     )
 
 
+# Pinned Copilot client (584f0d6, toolNames.ts and responsesApi.ts). These
+# read-only definitions may be advertised, never called or replayed as history.
+_ASK_FUNCTIONS = {"get_errors", "read_file", "list_dir", "file_search", "grep_search"}
+
+
+def _response_controls(payload: dict[str, Any], controls: dict[str, object]) -> dict[str, Any]:
+    """Separate only native fields absent from the shared Responses model."""
+    if "reasoning" in payload:
+        reasoning = payload["reasoning"]
+        efforts = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+        if (
+            not isinstance(reasoning, dict)
+            or reasoning.keys() != {"effort"}
+            or reasoning["effort"] not in efforts
+        ):
+            raise GatewayPolicyError("unsupported_feature")
+    cache_key = payload.get("prompt_cache_key")
+    if "prompt_cache_key" in payload and (
+        not isinstance(cache_key, str) or not re.fullmatch(r"[a-zA-Z0-9._:-]{1,256}", cache_key)
+    ):
+        raise GatewayPolicyError("unsupported_feature")
+    if (
+        type(payload.get("parallel_tool_calls", False)) is not bool
+        or payload.get("tool_choice", "none") not in ("none", "auto")
+        or payload.get("initiator", "user") not in ("user", "agent")
+        or payload.get("prompt_cache_retention", "in_memory") not in ("in_memory", "24h")
+        or {"prompt_cache_retention", "prompt_cache_options"} <= payload.keys()
+    ):
+        raise GatewayPolicyError("unsupported_feature")
+    if "headers" in payload and not valid_copilot_headers(payload["headers"], request=True):
+        raise GatewayPolicyError("unsupported_feature")
+    if "prompt_cache_options" in payload:
+        CopilotPromptCache.model_validate(payload["prompt_cache_options"])
+    shared = payload.copy()
+    for name in ("headers", "initiator", "prompt_cache_options"):
+        if name in shared:
+            controls[name] = shared.pop(name)
+    return shared
+
+
+def validate_response_tools(request: EngineResponsesRequest) -> None:
+    """Check the closed Ask advertisement policy before and after text masking."""
+    definitions = FunctionTools(limit=0)
+    total = 0
+    for tool in request.tools or []:
+        total += len(tool.model_dump_json(exclude_unset=True).encode())
+        if (
+            total > 65_536
+            or tool.name not in _ASK_FUNCTIONS
+            or not tool.description
+            or not tool.description.strip()
+            or len(tool.description) > 4096
+            or type((tool.model_extra or {}).get("strict", False)) is not bool
+        ):
+            raise GatewayPolicyError("unsupported_feature")
+        definitions._register(tool.name, tool.parameters)
+
+
 def parse_text_conversation(
-    payload: object, kind: Literal["chat", "responses"]
+    payload: object,
+    kind: Literal["chat", "responses"],
+    *,
+    operation_controls: dict[str, object] | None = None,
 ) -> EngineChatRequest | EngineResponsesRequest:
-    """Admit only the qualified Copilot text conversation on either transport."""
-    # Limit existing OpenAI validators to text messages and scalar generation
-    # controls. Optional metadata, tool schemas, history handles or opaque media
-    # could contain client context outside the message-text extraction paths.
+    """Enable native controls only for callers inspecting the entire immutable shape."""
+    if not isinstance(payload, dict):
+        raise GatewayPolicyError("unsupported_feature")
     fields = {"model", "stream", "stream_options", "temperature", "top_p", "store", "tools"}
     fields |= (
         {"messages", "max_tokens", "max_completion_tokens", "n"}
         if kind == "chat"
         else {"input", "instructions", "max_output_tokens", "include", "truncation", "text"}
     )
+    max_tools = 0
+    if kind == "responses" and operation_controls is not None:
+        payload = _response_controls(payload, operation_controls)
+        fields |= {
+            "reasoning",
+            "parallel_tool_calls",
+            "tool_choice",
+            "prompt_cache_key",
+            "prompt_cache_retention",
+        }
+        max_tools = len(_ASK_FUNCTIONS)
+    tools = payload.get("tools", [])
     if (
-        not isinstance(payload, dict)
-        or payload.keys() - fields
+        payload.keys() - fields
         or payload.get("store", False) is not False
-        or payload.get("tools", []) != []
+        or not isinstance(tools, list)
+        or len(tools) > max_tools
         or payload.get("include", []) not in ([], ["reasoning.encrypted_content"])
         or payload.get("truncation", "disabled") not in ("auto", "disabled")
         or (
@@ -128,6 +202,8 @@ def parse_text_conversation(
     request = parse_request(payload, kind=kind)
     if not isinstance(request, EngineChatRequest | EngineResponsesRequest):
         raise GatewayPolicyError("invalid_request")
+    if isinstance(request, EngineResponsesRequest) and request.tools:
+        validate_response_tools(request)
     return request
 
 
@@ -162,21 +238,17 @@ class _Options:
     """Copilot controls outside the shared provider schemas, local to one request."""
 
     tools: FunctionTools | None
+    compatibility: ModelCompatibility
     controls: dict[str, Any] = field(default_factory=dict)
     marks: dict[str, list[int]] = field(default_factory=dict)
     omitted: dict[str, Any] = field(default_factory=dict)
     diagnostic_id: str | None = None
     prediction: bool = False
 
-    def apply_subscription(self, data: dict[str, Any], kind: ModelRequestKind) -> None:
+    def apply_subscription(self, data: dict[str, Any]) -> None:
         """Restore qualified controls and hand the authorized destination to model routing."""
         data.update(self.controls)
-        # These provider versions reject IDE-supplied sampling controls.
-        if (kind, data["model"]) in {
-            ("chat", "claude-sonnet-5"),
-            ("anthropic", "claude-sonnet-5.5"),
-            ("anthropic", "claude-sonnet-5-5"),
-        }:
+        if self.compatibility.omit_sampling:
             for name in ("temperature", "top_p", "top_k"):
                 data.pop(name, None)
         data["model"] = COPILOT_SUBSCRIPTION
@@ -187,6 +259,8 @@ def _parse(
     kind: ModelRequestKind,
     path: str,
     options: _Options,
+    *,
+    subscription: bool,
 ) -> EngineChatRequest | EngineResponsesRequest | AnthropicRequest:
     try:
         if kind == "completion":
@@ -200,7 +274,11 @@ def _parse(
         if kind == "chat":
             return _chat(payload, options)
         if kind == "responses":
-            return parse_text_conversation(payload, kind)
+            if payload.keys() & {"headers", "initiator"}:
+                raise GatewayPolicyError("unsupported_feature")
+            return parse_text_conversation(
+                payload, kind, operation_controls=options.controls if subscription else None
+            )
     except (ValueError, TypeError):
         # Validation locations may contain caller-controlled keys.
         raise GatewayPolicyError("invalid_request") from None
@@ -264,7 +342,7 @@ def _messages(payload: dict[str, Any], options: _Options) -> AnthropicRequest:
         thinking = payload.pop("thinking")
         if not isinstance(thinking, dict):
             raise GatewayPolicyError("unsupported_feature")
-        options.controls["thinking"] = _thinking(thinking, options, payload.get("model"))
+        options.controls["thinking"] = _thinking(thinking, options)
     if "output_config" in payload:
         output = payload.pop("output_config")
         if (
@@ -278,7 +356,7 @@ def _messages(payload: dict[str, Any], options: _Options) -> AnthropicRequest:
     return AnthropicRequest.model_validate(payload)
 
 
-def _thinking(value: dict[str, Any], options: _Options, model: object) -> dict[str, Any]:
+def _thinking(value: dict[str, Any], options: _Options) -> dict[str, Any]:
     """Only forward known adaptive settings; inspect optional nested IDE hints locally."""
     if value == {"type": "disabled"}:
         return value
@@ -291,7 +369,7 @@ def _thinking(value: dict[str, Any], options: _Options, model: object) -> dict[s
         result["display"] = value["display"]
     hints = {key: v for key, v in value.items() if key not in result}
     if hints:
-        if model not in ("claude-sonnet-5.5", "claude-sonnet-5-5") or len(hints) > 4:
+        if not options.compatibility.inspect_thinking_hints or len(hints) > 4:
             raise GatewayPolicyError("unsupported_feature")
         _check_hints(hints)
         options.omitted["thinking_hints"] = hints
@@ -376,6 +454,7 @@ async def process_copilot_request(
         _raise_output_limit,
         immediate_response,
         request_mutation,
+        set_response_notices,
         validate_current_scan,
     )
 
@@ -397,9 +476,12 @@ async def process_copilot_request(
     options = _Options(
         FunctionTools(handler.max_tool_calls_per_response)
         if subscription and kind in {"chat", "anthropic"}
-        else None
+        else None,
+        compatibility=model_compatibility(kind, context.resolved_model),
     )
-    request = _parse(payload, kind, handler.request_headers[":path"], options)
+    request = _parse(
+        payload, kind, handler.request_headers[":path"], options, subscription=subscription
+    )
     if (
         request.model != context.resolved_model
         or not context.pii_policy.enabled
@@ -417,11 +499,7 @@ async def process_copilot_request(
     if subscription:
         protected = immutable_values(extracted, options.controls | options.omitted)
     handler.mcp_sources = collect_sources([*(segment.text for segment in segments), *protected])
-    key = make_session_key(
-        admission.destination_policy,
-        request.model_copy(update={"model": context.destination_id}),
-        request_nonce=secrets.token_bytes(32),
-    )
+    key = make_session_key(context, request, request_nonce=secrets.token_bytes(32))
     reply = await handler.client.analyze_request(
         original,
         key,
@@ -439,16 +517,13 @@ async def process_copilot_request(
     validate_current_scan(original, reply, text_enabled=True, inspection_only=len(protected))
     if not isinstance(reply.request, EngineChatRequest | EngineResponsesRequest | AnthropicRequest):
         raise InvalidEngineReplyError
-    handler.response_notice_allowed = kind == "responses"
-    handler.notice_messages = (
-        list(reply.notices.response) if handler.response_notice_allowed else []
-    )
+    set_response_notices(handler, reply)
     handler.reversal_map.update(reply.reversal)
     handler.reversal_entity_prefixes = placeholder_entity_prefixes(handler.reversal_map)
     handler.request_stats = RequestStats(reply.report, reply.analysis, reply.decision)
     data = _provider_body(handler, reply.request, options)
     if subscription:
-        options.apply_subscription(data, kind)
+        options.apply_subscription(data)
     body = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     if len(body) > handler.max_transformed_request_bytes:
         _raise_output_limit(len(body), handler.max_transformed_request_bytes)
@@ -477,6 +552,8 @@ def _provider_body(
         data = request.model_dump(mode="json", exclude_unset=True)
         _inject_guard(data, "anthropic")
         return data
+    if isinstance(request, EngineResponsesRequest) and request.tools:
+        validate_response_tools(request)
     if isinstance(request, EngineChatRequest) and request.tools:
         if options.tools is None:
             handler.max_tool_calls_per_response = (

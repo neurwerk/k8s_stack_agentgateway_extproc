@@ -173,10 +173,9 @@ class NativeAdmission(BaseModel):
 
     def validate_route(self, request_id: str | None, settings: NativeSettings) -> None:
         """Check the exact route grant and refuse limits outside the local budget."""
-        if self.request_id != request_id or set(self.permissions) != {
-            "llm:invoke",
-            f"model:{self.destination_id}:invoke",
-        }:
+        if self.request_id != request_id or self.principal_id.startswith("gh:"):
+            raise NativeRequestError(403)
+        if set(self.permissions) != {"llm:invoke", f"model:{self.destination_id}:invoke"}:
             raise NativeRequestError(403)
         if not settings.enabled or self.operation_id not in _OPERATIONS:
             raise NativeRequestError(403)

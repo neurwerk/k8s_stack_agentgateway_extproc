@@ -20,11 +20,14 @@ from agentgateway_extproc.lib.pipeline.reasoning import (
 from agentgateway_extproc.lib.pipeline.sse import SseEvent
 from agentgateway_extproc.models.exceptions import InvalidReversalError
 from agentgateway_extproc.models.openai_response import (
+    COPILOT_RESPONSES,
     RESPONSES_EVENT,
     ArgumentsDeltaEvent,
     ArgumentsDoneEvent,
     ChatChunk,
     ChatResponse,
+    CopilotUsage,
+    CopilotWebSocketError,
     FailedEvent,
     ItemCoordinate,
     ItemEvent,
@@ -49,6 +52,7 @@ from agentgateway_extproc.models.openai_response import (
     TextDoneEvent,
     ToolDelta,
     WebSocketError,
+    valid_copilot_headers,
 )
 
 if TYPE_CHECKING:
@@ -99,12 +103,15 @@ def _complete_response(response: ResponsesResponse, *, incomplete_item: bool = F
         _complete_item(item)
 
 
-def validate_json_response(kind: str, payload: object, *, max_tool_calls: int = 32) -> None:
+def validate_json_response(
+    kind: str, payload: object, *, max_tool_calls: int = 32, profile: str | None = None
+) -> None:
     """Admit only complete, supported JSON envelopes, including all nested output fields."""
     if kind == "responses":
-        response = ResponsesResponse.model_validate(payload)
+        response = ResponsesResponse.model_validate(payload, context=profile)
         _check_tool_budget(
-            sum(isinstance(item, OutputFunction) for item in response.output), max_tool_calls
+            sum(isinstance(item, OutputFunction) for item in response.output),
+            0 if profile == COPILOT_RESPONSES else max_tool_calls,
         )
         _complete_response(response)
         return
@@ -241,6 +248,7 @@ class OpenAIStreamValidator:
         self,
         kind: str,
         *,
+        profile: str | None = None,
         openrouter: bool = False,
         ovh_deepseek: bool = False,
         local_created_drift: bool = False,
@@ -249,14 +257,16 @@ class OpenAIStreamValidator:
     ) -> None:
         """Keep only stream-local identities, hashes and incomplete tool arguments."""
         self.kind = kind
+        self.profile = profile
         self.openrouter = openrouter
         self.ovh_deepseek = ovh_deepseek
         self.local_created_drift = local_created_drift
         self.retain_chat_arguments = retain_chat_arguments
-        self.max_tool_calls = max_tool_calls
+        self.max_tool_calls = 0 if profile == COPILOT_RESPONSES else max_tool_calls
         self._tool_call_count = 0
         self._router_usage_seen = False
         self._finish_reasons: dict[int, str] = {}
+        self.incomplete = False
         self.terminal = False
         self.identity: tuple[str, str, int] | None = None
         self.choices: set[int] = set()
@@ -317,9 +327,16 @@ class OpenAIStreamValidator:
         """Validate one native event, replacing failures with content-free envelopes."""
         if self.terminal:
             raise InvalidReversalError("data after protocol completion")
+        if self.profile == COPILOT_RESPONSES and "headers" in payload:
+            payload = payload.copy()
+            if not valid_copilot_headers(payload.pop("headers"), request=False):
+                raise InvalidReversalError("invalid Copilot event headers")
         if payload.get("type") == "error":
             if "error" in payload:
-                error = WebSocketError.model_validate(payload)
+                schema = (
+                    CopilotWebSocketError if self.profile == COPILOT_RESPONSES else WebSocketError
+                )
+                error = schema.model_validate(payload)
                 code = error.error.code
                 sequence = error.sequence_number
             else:
@@ -331,18 +348,34 @@ class OpenAIStreamValidator:
             self.terminal = True
             return {"type": "error", "error": _public_error(code)}
 
-        # Keep the shared HTTP schema closed to all non-null continuation IDs.
-        response = payload.get("response")
-        if isinstance(response, dict) and "previous_response_id" in response:
-            if response["previous_response_id"] != previous_response_id:
-                raise InvalidReversalError("Responses parent identity changed")
-            payload = {**payload, "response": {**response, "previous_response_id": None}}
+        payload = self._check_parent(payload, previous_response_id)
         if payload.get("type") == "response.failed":
-            return self._without_output(FailedEvent.model_validate(payload))
+            return self._without_output(FailedEvent.model_validate(payload, context=self.profile))
         if payload.get("type") == "response.incomplete" and self.call_ids:
-            return self._without_output(LifecycleEvent.model_validate(payload))
+            return self._without_output(
+                LifecycleEvent.model_validate(payload, context=self.profile)
+            )
         self._responses("message", payload, websocket=True)
         return None
+
+    def _check_parent(self, payload: dict[str, object], expected: str | None) -> dict[str, object]:
+        """Check ancestry before accepting a start or restoring even reflected text."""
+        response = payload.get("response")
+        if not isinstance(response, dict):
+            return payload  # The event schema requires a response on every lifecycle event.
+        if "previous_response_id" not in response:
+            if (
+                self.profile == COPILOT_RESPONSES
+                and expected is not None
+                and payload.get("type") == "response.created"
+            ):
+                raise InvalidReversalError("Responses parent identity missing")
+            return payload
+        if response["previous_response_id"] != expected:
+            raise InvalidReversalError("Responses parent identity changed")
+        # The HTTP schema forbids stored history. Only its validation view changes;
+        # the caller delivers the exact verified provider handle.
+        return {**payload, "response": {**response, "previous_response_id": None}}
 
     def _without_output(self, event: FailedEvent | LifecycleEvent) -> dict[str, object]:
         """Discard failed output and truncated calls that can end mid-JSON."""
@@ -405,6 +438,7 @@ class OpenAIStreamValidator:
                     call.completed = value if self.retain_chat_arguments else None
                 self.finished_choices.add(choice.index)
                 self._finish_reasons[choice.index] = choice.finish_reason
+                self.incomplete |= choice.finish_reason in {"length", "content_filter"}
         self._record_router_usage(chunk)
 
     def _router_usage_echo(self, chunk: ChatChunk) -> bool:
@@ -461,7 +495,16 @@ class OpenAIStreamValidator:
         self.sequence = sequence
 
     def _responses(self, event_name: str, payload: object, *, websocket: bool = False) -> None:
-        parsed = RESPONSES_EVENT.validate_python(payload)
+        if (
+            self.profile == COPILOT_RESPONSES
+            and isinstance(payload, dict)
+            and payload.get("type") == "response.completed"
+            and "copilot_usage" in payload
+        ):
+            # Validate the extension separately; forward the original native event.
+            payload = payload.copy()
+            CopilotUsage.model_validate(payload.pop("copilot_usage"))
+        parsed = RESPONSES_EVENT.validate_python(payload, context=self.profile)
         if event_name not in {"message", parsed.type}:
             raise InvalidReversalError("invalid Responses event sequence")
         self._advance(parsed.sequence_number)
@@ -516,6 +559,7 @@ class OpenAIStreamValidator:
         if response.status != event.type.removeprefix("response."):
             raise InvalidReversalError("Responses terminal status disagrees")
         _complete_response(response, incomplete_item=any(i.incomplete for i in self.items.values()))
+        self.incomplete = response.status == "incomplete"
         # Native streams may complete without repeating their already closed items.
         if len(response.output) not in {0, len(self.items)} or any(
             not item.closed for item in self.items.values()

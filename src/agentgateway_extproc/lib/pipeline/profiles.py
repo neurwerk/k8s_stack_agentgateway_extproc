@@ -8,8 +8,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal, cast
 
+from agentgateway_extproc.config.copilot import CLIENT_HEADERS
 from agentgateway_extproc.gen import ext_proc_pb2, shared_envoy_pb2
 from agentgateway_extproc.lib.pipeline.copilot_suggestions import NES_MODEL, SUGGESTION_HOSTS
+from agentgateway_extproc.lib.session import http_conversation_id
 from agentgateway_extproc.models.admission import AdmissionEnvelope
 from agentgateway_extproc.models.exceptions import GatewayPolicyError
 from agentgateway_extproc.models.types import PROVIDER_CREDENTIAL_HEADERS, REQUEST_HEADERS
@@ -27,13 +29,18 @@ class ModelProfile:
     path: str
     credential_headers: frozenset[str] = frozenset({"authorization"})
     forward_proxy_path: str | None = None
+    # IDEs can consume even plain-text assistant turns as program input.
+    inline_notices: bool = False
 
 
 _PROFILES = {
-    "openai-chat-completions-v1": ModelProfile("chat", "/v1/chat/completions"),
-    "openai-responses-v1": ModelProfile("responses", "/v1/responses"),
+    "openai-chat-completions-v1": ModelProfile("chat", "/v1/chat/completions", inline_notices=True),
+    "openai-responses-v1": ModelProfile("responses", "/v1/responses", inline_notices=True),
     "openai-codex-responses-v1": ModelProfile(
-        "responses", "/v1/responses", forward_proxy_path="/backend-api/codex/responses"
+        "responses",
+        "/v1/responses",
+        forward_proxy_path="/backend-api/codex/responses",
+        inline_notices=True,
     ),
     "anthropic-messages-v1": ModelProfile("anthropic", "/v1/messages", frozenset({"x-api-key"})),
     "google-generate-content-v1": ModelProfile("google", "", frozenset({"x-goog-api-key"})),
@@ -42,6 +49,10 @@ _PROFILES = {
     "github-copilot-responses-v1": ModelProfile("responses", "/responses"),
     "github-copilot-inline-v1": ModelProfile("completion", ""),
 }
+_CONVERSATION_HEADERS = frozenset({"x-session-id", "x-conversation-id"})
+_ACCOUNT_HEADERS = frozenset(
+    {"chatgpt-account-id", "openai-organization", "openai-project", "x-goog-user-project"}
+)
 _RETAINED_HEADERS = frozenset(
     {
         ":method",
@@ -49,8 +60,6 @@ _RETAINED_HEADERS = frozenset(
         "content-type",
         "content-encoding",
         "content-length",
-        "x-session-id",
-        "x-conversation-id",
         "anthropic-version",
         "accept",
         "mcp-protocol-version",
@@ -71,7 +80,7 @@ def model_profile(admission: AdmissionEnvelope) -> ModelProfile:
         and (
             context.entry_mode != "forward_proxy"
             or context.provider_credential_source != "override"
-            or context.credential_kind is None
+            or context.identity_source not in {"neurwerk-api-key", "github-account"}
             or context.upstream_authority is None
             or (
                 context.upstream_authority in SUGGESTION_HOSTS
@@ -134,9 +143,35 @@ def header_value(header: shared_envoy_pb2.HeaderValue) -> str:
     return header.raw_value.decode(errors="replace") if header.raw_value else header.value
 
 
+def _conversation_id(
+    items: Iterable[shared_envoy_pb2.HeaderValue], credentials: frozenset[str]
+) -> str | None:
+    """Use only the validated override and exact, unambiguous account and session bytes."""
+    selected = _CONVERSATION_HEADERS
+    if credentials:
+        selected = selected | credentials | _ACCOUNT_HEADERS
+    values: dict[str, bytes] = {}
+    for item in items:
+        name = item.key.lower()
+        if name not in selected:
+            continue
+        value = item.raw_value or item.value.encode()
+        if name in values or not value.strip():
+            return None
+        values[name] = value
+    session = values.pop("x-session-id", None)
+    conversation = values.pop("x-conversation-id", None)
+    if session and conversation and session != conversation:
+        return None
+    reference = session or conversation
+    if not reference or not credentials.issubset(values):
+        return None
+    return http_conversation_id(reference, override=values)
+
+
 def request_headers(  # noqa: C901
     request: ext_proc_pb2.ProcessingRequest, admission: AdmissionEnvelope
-) -> tuple[dict[str, str], list[str]]:
+) -> tuple[dict[str, str], list[str], str | None]:
     """Validate transport while keeping credential values out of retained state."""
     items = request.request_headers.headers.headers
     names = [item.key.lower() for item in items]
@@ -149,7 +184,7 @@ def request_headers(  # noqa: C901
         item.raw_value and item.value and item.key.lower() not in REQUEST_HEADERS for item in items
     ) or (
         admission.request_context.destination_kind == "model"
-        and any(names.count(name) > 1 for name in _RETAINED_HEADERS)
+        and any(names.count(name) > 1 for name in _RETAINED_HEADERS | _CONVERSATION_HEADERS)
     ):
         raise GatewayPolicyError("invalid_request")
     for name in sorted(
@@ -170,7 +205,7 @@ def request_headers(  # noqa: C901
         # The MCP validator rejects mirrored parameter headers when inspection is
         # enabled. Retain their presence, never their uninspected values.
         headers.update({name: "" for name in names if name.startswith("mcp-param-")})
-        return headers, [name for name in names if name in REQUEST_HEADERS]
+        return headers, [name for name in names if name in REQUEST_HEADERS], None
     profile = model_profile(admission)
     path = operation_path(headers.get(":path", ""), admission)
     expected_path = (
@@ -249,31 +284,11 @@ def request_headers(  # noqa: C901
         removed.extend(_copilot_removed_headers(items))
         headers = {key: value for key, value in headers.items() if key not in removed}
         removed = sorted(set(removed))
-    return headers, removed
-
-
-_IDE_VERSION = r"[0-9]{1,10}(?:\.[0-9]{1,10}){1,3}"
-_CHANNEL = r"-(?:insider|pre|rc)(?:\.[0-9]{1,10})?"
-_COPILOT_CLIENT_HEADERS = {
-    "anthropic-version": r"2023-06-01",
-    "accept": r"(?:application/json|text/event-stream|\*/\*)",
-    "editor-version": (
-        rf"(?i)(?:vscode(?:-insiders)?|visualstudio|vs)/{_IDE_VERSION}"
-        rf"(?:{_CHANNEL}|\+[0-9]{{1,10}}\.[0-9]{{1,10}})?"
-    ),
-    "editor-plugin-version": (
-        rf"(?i)copilot(?:-chat)?/{_IDE_VERSION}(?:{_CHANNEL}|\+[a-f0-9]{{7,40}})?"
-    ),
-    "copilot-language-server-version": rf"{_IDE_VERSION}(?:{_CHANNEL})?",
-    "copilot-integration-id": r"(?:vscode|vs|visualstudio)-chat",
-    "openai-organization": r"github-copilot",
-    "openai-intent": r"copilot-(?:ghost|panel)|conversation-(?:panel|inline|agent)",
-    "x-interaction-type": r"conversation-(?:panel|inline|agent|background|subagent)",
-    "x-github-api-version": r"[0-9]{4}-[0-9]{2}-[0-9]{2}",
-    "x-initiator": r"user|agent",
-    "x-policy-id": r"nil",
-    "x-request-id": r"[A-Fa-f0-9-]{32,36}",
-}
+    # A verified GitHub pseudonym already identifies the account across token rotations.
+    credentials = (
+        frozenset() if admission.request_context.identity_source == "github-account" else preserved
+    )
+    return headers, removed, _conversation_id(items, credentials)
 
 
 def _validate_copilot_origin(items: Iterable[shared_envoy_pb2.HeaderValue], authority: str) -> None:
@@ -308,7 +323,7 @@ def _copilot_removed_headers(items: Iterable[shared_envoy_pb2.HeaderValue]) -> l
         for item in items
         if item.key.lower() not in transport
         and (
-            (pattern := _COPILOT_CLIENT_HEADERS.get(item.key.lower())) is None
+            (pattern := CLIENT_HEADERS.get(item.key.lower())) is None
             or not re.fullmatch(pattern, header_value(item))
         )
     ]

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from neurwerk_request_segments.models import EngineChatRequest, EngineResponsesRequest
 
+from agentgateway_extproc.lib.session import inspection_scope
 from agentgateway_extproc.models.exceptions import (
     GatewayPolicyError,
     InvalidReversalError,
@@ -30,23 +31,11 @@ def _digest(value: object) -> str:
     return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def reasoning_scope(context: RequestContext) -> str:
-    """Bind evidence to verified identity, credential mode, dispatch and gateway policy."""
-    return _digest(
-        [
-            "reasoning-scope-v1",
-            context.principal_id,
-            context.credential_id,
-            context.provider_id,
-            context.provider_credential_source,
-            context.protocol_profile,
-            context.dispatch_binding_id,
-            context.dispatch_destination_id,
-            context.resolved_model,
-            context.policy_revision,
-            context.pii_policy.enabled,
-        ]
-    )
+def reasoning_scope(context: RequestContext, session_id: str | None) -> str:
+    """Never authorize replay without a conversation in the admitted scope."""
+    if not session_id:
+        raise GatewayPolicyError("unverified_reasoning")
+    return _digest(["reasoning-scope-v2", inspection_scope(context), session_id])
 
 
 @dataclass
@@ -168,7 +157,7 @@ async def verify_reasoning(
     if handler.request_context is None:
         raise GatewayPolicyError("reasoning_context_missing")
     await handler.client.reasoning_receipts(
-        reasoning_scope(handler.request_context),
+        reasoning_scope(handler.request_context, handler.conversation_id),
         sorted(digests),
         record=False,
         correlation_id=handler.correlation_id,

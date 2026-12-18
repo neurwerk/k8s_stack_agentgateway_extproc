@@ -56,7 +56,7 @@ SECRET = "credential-sentinel"
 
 @pytest.fixture
 def admission():
-    return json.loads((Path(__file__).parent / "fixtures/admission-v6.json").read_text())
+    return json.loads((Path(__file__).parent / "fixtures/admission-v7.json").read_text())
 
 
 def headers(**changes):
@@ -334,7 +334,12 @@ async def test_websocket_rejects_changed_scope_policy_and_conflicting_reversal(
     continuation = create | {"previous_response_id": "root"}
     for change in (
         {"principal_id": "different"},
-        {"credential_id": "key", "credential_kind": "personal", "credential_context_version": "1"},
+        {
+            "identity_source": "neurwerk-api-key",
+            "credential_id": "key",
+            "credential_kind": "personal",
+            "credential_context_version": "1",
+        },
         {"binding_id": "different"},
         {"policy_revision": "new"},
     ):
@@ -490,7 +495,7 @@ async def test_one_resolution_drives_permissions_policy_and_final_provider_model
         assert metadata["target_credential_mode"] == "override"
         if not responses and requested != "provider-chat" and pii:
             expected = json.loads(
-                (Path(__file__).parent / "fixtures/resolved-context-v6.json").read_text()
+                (Path(__file__).parent / "fixtures/resolved-context-v7.json").read_text()
             )
             assert MessageToDict(result.dynamic_metadata) == expected
         assert (context.binding_id, context.provider_id) == ("openai-api", "openai")
@@ -535,7 +540,10 @@ async def test_invalid_admission_fails_before_engine(admission, engine_client, c
         context["principal_id"] = "another-subject"
     elif changed == "credential":
         context.update(
-            credential_context_version="1", credential_id="personal-1", credential_kind="personal"
+            identity_source="neurwerk-api-key",
+            credential_context_version="1",
+            credential_id="personal-1",
+            credential_kind="personal",
         )
         admission["destination_policy"].update(
             credential_context_version="1", credential_id="personal-2", credential_kind="personal"
@@ -628,6 +636,7 @@ async def test_envelope_is_locked_including_binding_and_permissions(
         ("native-model", None, 400, "audio-speech"),
         ("duplicate", None, 400, "audio-speech"),
         ("ok", None, None, "audio-voices"),
+        ("reserved-subject", None, 403, "audio-voices"),
         ("no-grant", ["llm:invoke", "model:other:invoke"], 403, "audio-voices"),
         ("ok", None, None, "audio-speech-timestamps"),
         ("model-in-vad", None, 400, "audio-speech-timestamps"),
@@ -683,7 +692,7 @@ async def test_selection_outside_binding_or_grant_never_reaches_analysis(  # noq
     metadata = {
         "contract_version": 1,
         "request_id": "native-request",
-        "principal_id": "app-principal",
+        "principal_id": "gh:v1:" + "a" * 64 if model == "reserved-subject" else "app-principal",
         "binding_id": "self-hosted",
         "destination_id": destination,
         "operation_id": operation,
@@ -1524,10 +1533,11 @@ async def test_ambiguous_or_missing_transport_is_rejected(admission, engine_clie
 
 
 @pytest.mark.parametrize("key_kind", ["personal", "managed"])
-async def test_v5_notice_identity_uses_neurwerk_key_and_existing_cache(
+async def test_notice_identity_uses_neurwerk_key_and_existing_cache(
     admission, engine_client, key_kind
 ):
     admission["request_context"].update(
+        identity_source="neurwerk-api-key",
         credential_context_version="1",
         credential_id="example-key",
         credential_kind=key_kind,

@@ -59,6 +59,7 @@ class CopilotCompletionStream:
         self._active = {i: PlaceholderStreamRewriter(reversal) for i in range(choices)}
         self._decoder = SseDecoder()
         self._done = False
+        self.incomplete = False
 
     def feed(self, text: str, *, final: bool) -> str:
         """Require complete data-only events, one finish per choice and a terminal marker."""
@@ -95,4 +96,5 @@ class CopilotCompletionStream:
         if rendered or "text" in choice.model_fields_set:
             choice.text = rendered
         if choice.finish_reason is not None:
+            self.incomplete |= choice.finish_reason != "stop"
             del self._active[choice.index]

@@ -47,6 +47,7 @@ from agentgateway_extproc.lib.pipeline.request_validation import (
 )
 from agentgateway_extproc.lib.request_segments import extract_request
 from agentgateway_extproc.lib.session import make_session_key
+from agentgateway_extproc.lib.websocket_admission import SocketEnvelope
 from agentgateway_extproc.models.admission import COPILOT_SUBSCRIPTION
 from agentgateway_extproc.models.destination import ModelDestinationPolicy
 from agentgateway_extproc.models.engine import (
@@ -165,6 +166,10 @@ async def inspect_websocket_request(
     admission = handler.admission
     if (
         admission is None
+        or (
+            admission.request_context.identity_source == "github-account"
+            and not isinstance(admission, SocketEnvelope)
+        )
         or model_profile(admission).request_kind != "responses"
         or handler.destination_policy != admission.destination_policy
         or not 1 <= len(session_id) <= 256
@@ -214,10 +219,11 @@ async def _inspect_request(
 ) -> ext_proc_pb2.ProcessingResponse | dict[str, object]:
     """Apply shared inspection; only HTTP produces a request mutation."""
     policy = handler.destination_policy
-    if policy is None:
+    if policy is None or handler.admission is None:
         raise GatewayPolicyError("permission_denied")
     websocket = session_id is not None
-    copilot = handler.admission is not None and is_copilot(handler.admission)
+    copilot = is_copilot(handler.admission)
+    operation_controls: dict[str, object] | None = None
     projection: EngineResponseFunctionOutput | None = None
     protected: tuple[str, ...] = ()
     string_input = False
@@ -264,32 +270,33 @@ async def _inspect_request(
         if handler.mcp_headers.session_id is None:
             handler.request_nonce = secrets.token_bytes(32)
         session_key = make_session_key(
-            policy,
+            handler.admission.resolve_mcp(),
             request,
             mcp_session_id=handler.mcp_headers.session_id,
             request_nonce=handler.request_nonce,
         )
         handler.record_dispatch("mcp_analyzed")
     else:
+        copilot_context = None
         try:
-            path = handler.request_headers.get(":path", "").split("?", 1)[0]
-            kind = (
-                "responses"
-                if path.endswith("/responses")
-                else "chat"
-                if path.endswith("/chat/completions")
-                else None
-            )
-            if handler.admission is not None:
-                kind = model_profile(handler.admission).request_kind
-                if kind not in {"chat", "responses"}:
-                    raise GatewayPolicyError("unsupported_feature")
-                if kind == "responses" and isinstance(payload, dict) and payload.get("background"):
-                    raise GatewayPolicyError("unsupported_feature")
+            kind = model_profile(handler.admission).request_kind
+            if kind not in {"chat", "responses"}:
+                raise GatewayPolicyError("unsupported_feature")
+            if kind == "responses" and isinstance(payload, dict) and payload.get("background"):
+                raise GatewayPolicyError("unsupported_feature")
             if websocket and copilot:
                 from agentgateway_extproc.lib.pipeline.copilot import parse_text_conversation
 
-                request = parse_text_conversation(payload, "responses")
+                # An explicit model on the same binding cannot borrow subscription controls.
+                model = payload.get("model") if isinstance(payload, dict) else None
+                if not isinstance(model, str):
+                    raise GatewayPolicyError("invalid_request")
+                copilot_context = handler.admission.resolve_model(model)
+                if copilot_context.destination_id == COPILOT_SUBSCRIPTION:
+                    operation_controls = {}
+                request = parse_text_conversation(
+                    payload, "responses", operation_controls=operation_controls
+                )
                 handler.max_tool_calls_per_response = 0
             else:
                 request = parse_request(
@@ -357,34 +364,28 @@ async def _inspect_request(
         if not isinstance(request, EngineChatRequest | EngineResponsesRequest):
             handler.record_dispatch("protocol_failure")
             return immediate_response(400, '{"error":"invalid model request"}')
-        model_id = request.model
-        if handler.admission is not None:
-            handler.request_context = handler.admission.resolve_model(request.model)
-            model_id = handler.request_context.destination_id
-            handler.response_api_kind = model_profile(handler.admission).request_kind
-            handler.expected_response_format = "sse" if request.stream else "json"
-            if copilot and (
-                request.model != handler.request_context.resolved_model
-                or not handler.request_context.pii_policy.enabled
-                or handler.request_context.pii_policy.observe
-                or handler.request_context.content_tracing_enabled
-            ):
-                raise GatewayPolicyError("permission_denied")
+        handler.request_context = copilot_context or handler.admission.resolve_model(request.model)
+        model_id = handler.request_context.destination_id
+        handler.response_api_kind = kind
+        handler.expected_response_format = "sse" if request.stream else "json"
+        if copilot and (
+            request.model != handler.request_context.resolved_model
+            or not handler.request_context.pii_policy.enabled
+            or handler.request_context.pii_policy.observe
+            or handler.request_context.content_tracing_enabled
+        ):
+            raise GatewayPolicyError("permission_denied")
         if model_id not in policy.models:
             return immediate_response(400, '{"error":"unknown model"}')
-        handler.text_pii_enabled = (
-            handler.request_context.pii_policy.enabled
-            if handler.request_context is not None
-            else bool(policy.models[model_id])
-        )
-        handler.text_pii_observe = policy.models[model_id] == "observe"
+        handler.text_pii_enabled = handler.request_context.pii_policy.enabled
+        handler.text_pii_observe = handler.request_context.pii_policy.observe
         handler.mcp_sources = source_union(
             inherited_sources or (),
             collect_sources(segment.text for segment in extract_request(request).segments),
         )
         attachments = _model_attachments(request)
         attachment_mode = policy.attachment_modes.get(model_id, "block")
-        if handler.admission is not None and attachments and attachment_mode == "passthrough":
+        if attachments and attachment_mode == "passthrough":
             raise GatewayPolicyError("unsupported_feature")
         image_forwarding = policy.image_forwarding.get(model_id, "none")
         pdf_mode = policy.pdf_modes.get(model_id)
@@ -565,10 +566,10 @@ async def _inspect_request(
                 '{"error":"Document extraction is incomplete; a visible warning cannot '
                 'be included safely in a structured or tool-enabled response."}',
             )
-        if websocket and model_id == COPILOT_SUBSCRIPTION:
-            # The subscription's wire model is client-supplied, just like the lane.
-            controls = {"stream_id": stream_id} if stream_id is not None else {}
-            protected = immutable_values(extract_request(request), controls)
+        if operation_controls is not None:
+            # The lane is restored separately by the conversation owner.
+            lane = {"stream_id": stream_id} if stream_id is not None else {}
+            protected = immutable_values(extract_request(request), operation_controls | lane)
         elif websocket and isinstance(request, EngineResponsesRequest):
             string_input = isinstance(request.input, str)
             projection = _inspection_controls(request, stream_id, copilot=copilot)
@@ -584,6 +585,8 @@ async def _inspect_request(
             collect_sources(segment.text for segment in extract_request(request).segments),
             collect_sources(protected),
         )
+        if session_id is not None:
+            handler.conversation_id = f"ws:{session_id}"
         if not handler.mcp_sources and (
             (unchecked_without_documents and not websocket)
             or (not handler.text_pii_enabled and not (images and images.protect_faces))
@@ -625,12 +628,8 @@ async def _inspect_request(
                     _clear_request(handler)
                     return immediate_response(exc.status, json.dumps({"error": exc.message}))
             _clear_request(handler)
-            handler.response_processing_enabled = handler.admission is not None or bool(
-                handler.incomplete_extractions
-            )
-            handler.response_notice_allowed = handler.admission is None or bool(
-                handler.incomplete_extractions
-            )
+            handler.response_processing_enabled = True
+            handler.response_notice_allowed = bool(handler.incomplete_extractions)
             handler.record_dispatch("model_bypass")
             if websocket:
                 handler.response_structured_json = isinstance(
@@ -639,21 +638,13 @@ async def _inspect_request(
                 return _websocket_body(handler, strict_json_loads(body))
             body, alias_changed = _upstream_model_body(handler, body)
             return request_mutation(body, {}, converted or alias_changed)
-        conversation_id = handler.request_headers.get(
-            "x-session-id"
-        ) or handler.request_headers.get("x-conversation-id")
-        if websocket:
-            conversation_id = session_id
-        elif converted:
-            conversation_id = None
+        conversation_id = None if converted and not websocket else handler.conversation_id
         if conversation_id is None:
             handler.request_nonce = secrets.token_bytes(32)
         session_key = make_session_key(
-            policy,
-            request.model_copy(update={"model": model_id})
-            if handler.admission is not None
-            else request,
-            conversation_id=conversation_id[:256] if conversation_id else None,
+            handler.request_context,
+            request,
+            conversation_id=conversation_id,
             request_nonce=handler.request_nonce,
         )
         handler.record_dispatch("model_analyzed")
@@ -706,10 +697,16 @@ async def _inspect_request(
                 handler.record_dispatch("policy_block")
                 raise GatewayPolicyError("permission_denied")
             if copilot:
-                from agentgateway_extproc.lib.pipeline.copilot import copilot_blocked
+                from agentgateway_extproc.lib.pipeline.copilot import (
+                    copilot_blocked,
+                    validate_response_tools,
+                )
 
                 if copilot_blocked(handler, reply):
+                    handler.record_dispatch("policy_block")
                     raise GatewayPolicyError("permission_denied")
+                if isinstance(reply.request, EngineResponsesRequest) and reply.request.tools:
+                    validate_response_tools(reply.request)
             validate_current_scan(
                 request,
                 reply,
@@ -720,7 +717,7 @@ async def _inspect_request(
         if handler.restore_placeholders:
             validate_reversal(request, reply)
         # Nonterminal replies also carry content classification in route_class.
-        if handler.admission is not None and reply.decision == "reroute":
+        if reply.decision == "reroute":
             if handler.request_context is None:
                 raise GatewayPolicyError("unsupported_reroute")
             handler.request_context = handler.admission.resolve_reroute(
@@ -780,7 +777,6 @@ async def _inspect_request(
         isinstance(request, EngineChatRequest) and _has_structured_chat_format(request)
     ) or (isinstance(request, EngineResponsesRequest) and _has_structured_responses_format(request))
     is_mcp = isinstance(request, EngineMcpRequest)
-    handler.response_notice_allowed = not structured_response and not is_mcp
     handler.response_structured_json = structured_response
     handler.presidio_code = (
         _presidio_code(reply)
@@ -788,7 +784,7 @@ async def _inspect_request(
         and isinstance(request, EngineChatRequest | EngineResponsesRequest)
         else None
     )
-    handler.notice_messages = [] if is_mcp else list(reply.notices.response)
+    set_response_notices(handler, reply)
     handler.reversal_map.update(reply.reversal)
     handler.reversal_entity_prefixes = placeholder_entity_prefixes(handler.reversal_map)
     handler.request_stats = RequestStats(
@@ -895,6 +891,8 @@ async def _inspect_request(
         except DocumentError as exc:
             return immediate_response(exc.status, json.dumps({"error": exc.message}))
     if websocket:
+        if operation_controls is not None:
+            serialized.update(operation_controls)
         return _websocket_body(handler, serialized)
     mutated = json.dumps(
         serialized,
@@ -924,6 +922,18 @@ async def _inspect_request(
         if reply.entities:
             headers["x-pii-entities"] = ",".join(reply.entities)
     return request_mutation(mutated, headers, converted or mutated != body)
+
+
+def set_response_notices(handler: StreamHandler, reply: EngineReply) -> None:
+    """Apply the same output policy to an HTTP turn and a WebSocket operation."""
+    handler.response_notice_allowed = (
+        handler.response_api_kind in {"chat", "responses"}
+        and not handler.response_structured_json
+        and (handler.admission is None or model_profile(handler.admission).inline_notices)
+    )
+    handler.notice_messages = (
+        list(reply.notices.response) if handler.response_notice_allowed else []
+    )
 
 
 def validate_current_scan(
