@@ -33,7 +33,6 @@ class CopilotDiagnosticStream:
         self._profile = OpenAIStreamValidator(
             "chat", max_tool_calls=handler.max_tool_calls_per_response, retain_chat_arguments=True
         )
-        self.incomplete = False
         self._model = model
         self._text = PlaceholderStreamRewriter(handler.reversal_map)
         self._guard = GuardStreamStripper()
@@ -66,7 +65,6 @@ class CopilotDiagnosticStream:
                 output.append(_frame(payload))
         if final:
             self._profile.finish()
-            self.incomplete = self._profile.incomplete
             if (
                 self._handler.function_tools
                 and self._handler.function_tools.required

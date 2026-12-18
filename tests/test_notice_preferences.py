@@ -15,7 +15,7 @@ from agentgateway_extproc.lib.notice.preferences import (
 )
 from agentgateway_extproc.lib.notice.report import render_report
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
-from agentgateway_extproc.models.admission import metadata_from_request
+from agentgateway_extproc.models.destination import ModelDestinationPolicy
 from agentgateway_extproc.models.engine import AnalysisMetadata, PIIReport, VisualFindings
 from agentgateway_extproc.models.exceptions import TrustedMetadataError
 
@@ -68,24 +68,40 @@ async def test_lookup_uses_principal_and_only_personal_id_and_caches(engine_clie
         STUDIO_SETTINGS,
         mock_http_session(transport=httpx.MockTransport(reply), base_url="https://studio.test"),
     )
-    personal = {
-        **MODEL_POLICY,
-        "credential_context_version": "1",
-        "credential_id": "key",
-        "credential_kind": "personal",
-    }
-    managed = {**personal, "credential_kind": "managed"}
+    personal = ModelDestinationPolicy.model_validate(
+        {
+            **MODEL_POLICY,
+            "credential_context_version": "1",
+            "credential_id": "key",
+            "credential_kind": "personal",
+        }
+    )
+    managed = ModelDestinationPolicy.model_validate(
+        {
+            **MODEL_POLICY,
+            "credential_context_version": "1",
+            "credential_id": "key",
+            "credential_kind": "managed",
+        }
+    )
     handler = StreamHandler(engine_client, preferences_client=client)
-    await handler.handle(header_request(policy=personal))
+    await handler.handle(
+        header_request(
+            policy={
+                **MODEL_POLICY,
+                "credential_context_version": "1",
+                "credential_id": "key",
+                "credential_kind": "personal",
+            }
+        )
+    )
     assert handler.notice_preferences.show_pass is False
-    assert handler.admission is not None
-    context = handler.admission.request_context
-    assert await client.get(context) == handler.notice_preferences
-    await client.get(metadata_from_request(header_request(policy=managed)).request_context)
-    await client.get(metadata_from_request(header_request()).request_context)
+    assert await client.get(personal) == handler.notice_preferences
+    await client.get(managed)
+    await client.get(ModelDestinationPolicy.model_validate(MODEL_POLICY))
     assert requests == [
-        {"principal_id": context.principal_id, "credential_id": "key"},
-        {"principal_id": context.principal_id},
+        {"principal_id": personal.principal_id, "credential_id": "key"},
+        {"principal_id": personal.principal_id},
     ]
 
 
@@ -103,7 +119,7 @@ async def test_missing_or_invalid_studio_response_defaults_all_on(response) -> N
     ) as http:
         client = NoticePreferencesClient(STUDIO_SETTINGS, http)
         assert (
-            await client.get(metadata_from_request(header_request()).request_context)
+            await client.get(ModelDestinationPolicy.model_validate(MODEL_POLICY))
             == DEFAULT_PREFERENCES
         )
 
@@ -118,7 +134,7 @@ async def test_slow_studio_falls_back_within_the_short_deadline() -> None:
     ) as http:
         client = NoticePreferencesClient(STUDIO_SETTINGS.model_copy(update={"timeout": 0.01}), http)
         assert (
-            await client.get(metadata_from_request(header_request()).request_context)
+            await client.get(ModelDestinationPolicy.model_validate(MODEL_POLICY))
             == DEFAULT_PREFERENCES
         )
 
@@ -128,7 +144,7 @@ async def test_legacy_reply_inherits_new_flags_and_invalid_versions_fall_back() 
         ("show_no_pii", "show_pass", "show_changes", "show_reroutes", "show_timing"), True
     )
     legacy["show_pass"] = False
-    policy = metadata_from_request(header_request()).request_context
+    policy = ModelDestinationPolicy.model_validate(MODEL_POLICY)
     for payload, expected in [
         (legacy, NoticePreferences(show_pass=False)),
         ({**legacy, "show_detected_faces": False}, DEFAULT_PREFERENCES),

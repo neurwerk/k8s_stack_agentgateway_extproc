@@ -65,11 +65,6 @@ class AdmissionContext(AdmissionModel):
 
     request_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     principal_id: str
-    identity_version: Literal["2"]
-    identity_source: Literal["keycloak-jwt", "neurwerk-api-key", "github-account"]
-    identity_assurance: Literal["authenticated", "provider-attributed"]
-    identity_mode: Literal["linked", "provider"] | None
-    client_user_id: Annotated[str, Field(pattern=r"^gh:v1:[0-9a-f]{64}$")] | None
     credential_context_version: Literal["1"] | None
     credential_id: str | None
     credential_kind: Literal["personal", "managed"] | None
@@ -119,51 +114,24 @@ class AdmissionContext(AdmissionModel):
 
     @model_validator(mode="after")
     def validate_credential_binding(self) -> AdmissionContext:
-        """Bind the explicit evidence source to its assurance and credential fields."""
+        """Require a complete Neurwerk key identity and an identifiable billed provider."""
         if "upstream_authority" in self.model_fields_set and not self.protocol_profile.startswith(
             "github-copilot-"
         ):
             raise ValueError("fixed upstream authority requires a Copilot profile")  # noqa: TRY003
-        is_key = self.identity_source == "neurwerk-api-key"
-        credentials = (self.credential_context_version, self.credential_id, self.credential_kind)
-        if any((value is not None) != is_key for value in credentials):
-            raise ValueError("credential fields disagree with identity source")  # noqa: TRY003
-        if self.identity_source == "github-account":
-            self._validate_github_identity()
-        elif (
-            self.identity_assurance != "authenticated"
-            or self.identity_mode is not None
-            or self.client_user_id is not None
-            or self.principal_id.startswith("gh:")
-        ):
-            raise ValueError("invalid platform identity")  # noqa: TRY003
+        present = (
+            self.credential_context_version is not None,
+            self.credential_id is not None,
+            self.credential_kind is not None,
+        )
+        if any(present) and not all(present):
+            raise ValueError("credential fields must be paired")  # noqa: TRY003
         if self.provider_id is None and (
             self.provider_credential_source == "global"
             or (self.destination_kind != "mcp" and self.provider_credential_source != "none")
         ):
             raise ValueError("credential mode requires a provider")  # noqa: TRY003
         return self
-
-    def _validate_github_identity(self) -> None:
-        if (
-            self.identity_assurance != "provider-attributed"
-            or self.identity_mode is None
-            or self.client_user_id is None
-            or (self.identity_mode == "linked" and self.principal_id.startswith("gh:"))
-            or (self.identity_mode == "provider" and self.principal_id != self.client_user_id)
-        ):
-            raise ValueError("invalid GitHub attribution")  # noqa: TRY003
-        if (
-            self.provider_id != "github-copilot"
-            or not self.protocol_profile.startswith("github-copilot-")
-            or self.destination_kind != "model"
-            or self.operation_id != "create"
-            or self.upstream_authority is None
-            or self.entry_mode != "forward_proxy"
-            or self.api_path_prefix is not None
-            or self.provider_credential_source != "override"
-        ):
-            raise ValueError("GitHub attribution requires a Copilot proxy binding")  # noqa: TRY003
 
 
 class ModelBinding(AdmissionModel):
@@ -245,7 +213,7 @@ class McpRequestContext(AdmissionContext):
 class AdmissionEnvelope(AdmissionModel):
     """Lock a single upstream binding and its body-selectable model catalog."""
 
-    contract_version: Literal[7]
+    contract_version: Literal[6]
     request_context: AdmissionContext
     destination_policy: Annotated[DestinationPolicy, Field(discriminator="destination_kind")]
     model_bindings: FrozenMap[ModelId, ModelBinding] = Field(max_length=256)
@@ -278,8 +246,6 @@ class AdmissionEnvelope(AdmissionModel):
                 raise ValueError("admission credential identity disagrees")  # noqa: TRY003
             if self.model_bindings.keys() != policy.models.keys():
                 raise ValueError("model bindings must cover the policy exactly")  # noqa: TRY003
-            if context.identity_source == "github-account":
-                self._validate_github_policy(policy)
         elif self.model_bindings or self.reroute_targets:
             raise ValueError("MCP admission cannot contain model bindings")  # noqa: TRY003
         aliases: set[str] = set()
@@ -292,23 +258,6 @@ class AdmissionEnvelope(AdmissionModel):
                 raise ValueError("model binding omits required invocation permissions")  # noqa: TRY003
         self._validate_reroute_targets()
         return self
-
-    def _validate_github_policy(self, policy: ModelDestinationPolicy) -> None:
-        """Attribution permits only inspected inference on the admitted binding."""
-        permitted = {"llm:invoke"} | {f"model:{model}:invoke" for model in policy.models}
-        if (
-            policy.account_email is not None
-            or not set(self.request_context.permissions) <= permitted
-            or any(enabled is not True for enabled in policy.models.values())
-            or any(policy.local_models.values())
-            or self.reroute_targets
-            or any(policy.image_reroutes.values())
-            or any(
-                binding.content_tracing_enabled or binding.allowed_reroutes
-                for binding in self.model_bindings.values()
-            )
-        ):
-            raise ValueError("invalid GitHub inference policy")  # noqa: TRY003
 
     def _validate_reroute_targets(self) -> None:
         """Require complete target declarations and explicit local invocation grants."""
@@ -348,7 +297,7 @@ class AdmissionEnvelope(AdmissionModel):
                 or context.provider_id != "github-copilot"
                 or context.entry_mode != "forward_proxy"
                 or context.provider_credential_source != "override"
-                or context.identity_source not in {"neurwerk-api-key", "github-account"}
+                or context.credential_id is None
                 or context.upstream_authority
                 not in {"api.githubcopilot.com", "api.business.githubcopilot.com"}
                 or context.protocol_profile
@@ -451,7 +400,7 @@ def metadata_from_request(
             ),
         )
         return AdmissionEnvelope.model_validate(
-            {**payload, "contract_version": 7} if payload.get("contract_version") == 7 else payload
+            {**payload, "contract_version": 6} if payload.get("contract_version") == 6 else payload
         )
     except TrustedMetadataError:
         raise

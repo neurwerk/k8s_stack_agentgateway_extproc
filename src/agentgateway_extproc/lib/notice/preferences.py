@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict
 from agentgateway_extproc.config.settings import NoticePreferencesSettings
 from agentgateway_extproc.lib.http import create_session
 from agentgateway_extproc.models.admission import AdmissionContext
+from agentgateway_extproc.models.destination import ModelDestinationPolicy
 
 _PATH = "/internal/v1/notice-preferences"
 _TTL = 30.0
@@ -65,13 +66,9 @@ class NoticePreferencesClient:
         if self._owns_client and self._client is not None:
             await self._client.close()
 
-    async def get(self, policy: AdmissionContext) -> NoticePreferences:
+    async def get(self, policy: ModelDestinationPolicy | AdmissionContext) -> NoticePreferences:
         """Fetch at most once per stream; errors never delay model traffic beyond the timeout."""
-        if (
-            policy.identity_assurance != "authenticated"
-            or not self._settings.enabled
-            or self._client is None
-        ):
+        if not self._settings.enabled or self._client is None:
             return DEFAULT_PREFERENCES
         personal_id = policy.credential_id if policy.credential_kind == "personal" else None
         key = (policy.principal_id, personal_id)

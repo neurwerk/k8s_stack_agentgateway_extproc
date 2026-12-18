@@ -160,7 +160,6 @@ class StreamHandler:
         self.response_decoded_bytes = 0
         self.response_emitted_bytes = 0
         self.response_processed = False
-        self.response_incomplete = False
         self.response_started = False
         self.response_headers_accepted = False
         self.mcp_empty_eos_pending = False
@@ -178,7 +177,6 @@ class StreamHandler:
         self.response_processing_enabled = True
         self.text_pii_enabled = True
         self.text_pii_observe = False
-        self.conversation_id: str | None = None
         self.reasoning_digests: set[str] = set()
         self._dispatch_outcomes: set[str] = set()
 
@@ -186,11 +184,6 @@ class StreamHandler:
     def restore_placeholders(self) -> bool:
         """Only enforcing destinations create reversible placeholders."""
         return self.text_pii_enabled and not self.text_pii_observe
-
-    @property
-    def policy_blocked(self) -> bool:
-        """Report an explicit policy block for this stream."""
-        return "policy_block" in self._dispatch_outcomes
 
     def clear_sensitive_state(self) -> None:
         """Discard request-scoped plaintext reversal material."""
@@ -228,7 +221,6 @@ class StreamHandler:
         self.mcp_headers = None
         self.mcp_context = None
         self.request_nonce = None
-        self.conversation_id = None
         self.reasoning_digests.clear()
         self.response_headers_accepted = False
         self.mcp_empty_eos_pending = False
@@ -299,8 +291,6 @@ class StreamHandler:
         if is_copilot(metadata):
             self.debug_logging = False
             self.debug_errors = False
-        if metadata.request_context.identity_source == "github-account":
-            self.capture_expires = 0
         self.destination_policy = metadata.destination_policy
         self.correlation_id = metadata.request_context.request_id
 
@@ -324,10 +314,7 @@ class StreamHandler:
         header_items = request.request_headers.headers.headers
         if self.admission is None:
             raise TrustedMetadataError
-        if self.request_started:
-            # A second header event must not rebind the response to another account.
-            raise GatewayPolicyError("invalid_request")
-        headers, removed, self.conversation_id = profile_request_headers(request, self.admission)
+        headers, removed = profile_request_headers(request, self.admission)
         self.request_headers = headers
         self.request_started = True
         policy = self.destination_policy
@@ -722,11 +709,9 @@ class StreamHandler:
         return response
 
     async def _record_reasoning(self) -> None:
-        if not self.response_processed or not self.reasoning_digests:
-            return
-        if self.request_context is not None and self.conversation_id is not None:
+        if self.response_processed and self.reasoning_digests and self.request_context is not None:
             await self.client.reasoning_receipts(
-                reasoning_scope(self.request_context, self.conversation_id),
+                reasoning_scope(self.request_context),
                 sorted(self.reasoning_digests),
                 record=True,
                 correlation_id=self.correlation_id,
@@ -734,7 +719,7 @@ class StreamHandler:
                 if self.request_stats
                 else None,
             )
-        self.reasoning_digests.clear()
+            self.reasoning_digests.clear()
 
     def _process_response_bytes(
         self, chunk: bytes, end: bool

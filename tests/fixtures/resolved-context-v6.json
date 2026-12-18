@@ -2,11 +2,6 @@
   "neurwerk.request_context": {
     "request_id": "example-request",
     "principal_id": "example-subject",
-    "identity_version": "2",
-    "identity_source": "keycloak-jwt",
-    "identity_assurance": "authenticated",
-    "identity_mode": null,
-    "client_user_id": null,
     "credential_context_version": null,
     "credential_id": null,
     "credential_kind": null,
