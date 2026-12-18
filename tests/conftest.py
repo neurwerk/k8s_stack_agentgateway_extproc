@@ -237,7 +237,7 @@ def header_request(
                 ":path": f"/bindings/{binding}/v1/{operation}",
                 "content-type": "application/json",
             } | supplied
-            if policy.get("contract_version") != 7 and supplied[":path"].startswith("/v1/"):
+            if policy.get("contract_version") != 6 and supplied[":path"].startswith("/v1/"):
                 supplied[":path"] = "/bindings/test-binding" + supplied[":path"]
     values = [
         shared_envoy_pb2.HeaderValue(key=key, raw_value=value.encode())
@@ -320,7 +320,7 @@ def add_policy(
     """Attach the current admission envelope around the selected policy fixture."""
     if policy is not None:
         envelope = policy
-        if policy.get("contract_version") != 7 and policy.get("destination_kind") in {
+        if policy.get("contract_version") != 6 and policy.get("destination_kind") in {
             "model",
             "mcp",
         }:
@@ -336,13 +336,6 @@ def add_policy(
             context = {
                 "request_id": "0123456789abcdef0123456789abcdef",
                 "principal_id": policy.get("principal_id"),
-                "identity_version": "2",
-                "identity_source": "neurwerk-api-key"
-                if policy.get("credential_id")
-                else "keycloak-jwt",
-                "identity_assurance": "authenticated",
-                "identity_mode": None,
-                "client_user_id": None,
                 "credential_context_version": policy.get("credential_context_version"),
                 "credential_id": policy.get("credential_id"),
                 "credential_kind": policy.get("credential_kind"),
@@ -359,7 +352,7 @@ def add_policy(
                 "permissions": list(dict.fromkeys(permissions)),
             }
             envelope = {
-                "contract_version": 7,
+                "contract_version": 6,
                 "request_context": context,
                 "destination_policy": policy,
                 "model_bindings": {}

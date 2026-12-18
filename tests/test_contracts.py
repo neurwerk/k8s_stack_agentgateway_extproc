@@ -15,7 +15,7 @@ from agentgateway_extproc.lib.pipeline.guard import (
 )
 from agentgateway_extproc.lib.pipeline.reply_validation import _restore_reversal_leaves
 from agentgateway_extproc.lib.session import make_session_key
-from agentgateway_extproc.models.admission import metadata_from_request
+from agentgateway_extproc.models.destination import ModelDestinationPolicy
 from agentgateway_extproc.models.engine import (
     ENGINE_REQUEST_ADAPTER,
     EngineChatRequest,
@@ -25,8 +25,6 @@ from agentgateway_extproc.models.engine import (
     EngineResponsesRequest,
 )
 from agentgateway_extproc.models.exceptions import InvalidReversalError
-
-from .conftest import header_request
 
 
 def test_all_supported_request_families_validate_strictly() -> None:
@@ -704,7 +702,12 @@ def test_headerless_model_session_keys_are_request_scoped() -> None:
     request = EngineChatRequest(
         model="test", messages=[EngineMessage(role="user", content="first message")]
     )
-    first_policy = metadata_from_request(header_request()).resolve_model("test")
+    first_policy = ModelDestinationPolicy(
+        contract_version=1,
+        destination_kind="model",
+        principal_id="user-1",
+        models={"test": True},
+    )
     other_policy = first_policy.model_copy(update={"principal_id": "user-2"})
     first = make_session_key(first_policy, request, request_nonce=b"a" * 32)
     second = make_session_key(first_policy, request, request_nonce=b"b" * 32)
@@ -721,7 +724,12 @@ def test_session_key_prefers_gateway_conversation_header() -> None:
     """LibreChat's stable conversation header survives changing prompt history."""
     first = EngineChatRequest(model="test", messages=[EngineMessage(role="user", content="one")])
     second = EngineChatRequest(model="test", messages=[EngineMessage(role="user", content="two")])
-    policy = metadata_from_request(header_request()).resolve_model("test")
+    policy = ModelDestinationPolicy(
+        contract_version=1,
+        destination_kind="model",
+        principal_id="user-1",
+        models={"test": True},
+    )
     assert make_session_key(policy, first, conversation_id="conversation-1") == make_session_key(
         policy,
         second,

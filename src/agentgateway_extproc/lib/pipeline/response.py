@@ -408,16 +408,9 @@ def _validate_profile_response(handler: StreamHandler, payload: Any) -> None:
     if handler.admission is None or handler.response_api_kind == "mcp":
         return
     validate_json_response(
-        handler.response_api_kind,
-        payload,
-        max_tool_calls=handler.max_tool_calls_per_response,
-        profile=handler.admission.request_context.protocol_profile,
+        handler.response_api_kind, payload, max_tool_calls=handler.max_tool_calls_per_response
     )
     _check_subscription_model(handler, payload["model"])
-    handler.response_incomplete = payload.get("status") == "incomplete" or any(
-        choice["finish_reason"] in {"length", "content_filter"}
-        for choice in payload.get("choices", [])
-    )
 
 
 def _check_subscription_model(handler: StreamHandler, model: str) -> None:
@@ -611,7 +604,6 @@ class _ResponseStream:
         self._profile = (
             OpenAIStreamValidator(
                 handler.response_api_kind,
-                profile=handler.admission.request_context.protocol_profile,
                 openrouter=handler.admission.request_context.provider_id == "openrouter",
                 ovh_deepseek=is_ovh_deepseek(handler.request_context),
                 local_created_drift=_local_chat_dispatch(handler),
@@ -1197,7 +1189,6 @@ class SseResponseProcessor(_ResponseStream):
         if final:
             if self._profile is not None:
                 self._profile.finish()
-                self._handler.response_incomplete = self._profile.incomplete
                 self._handler.reasoning_digests.update(self._profile.reasoning_digests)
             output.extend(self._render_detached_tails(self._finish_channels()))
             output.extend(self._render_terminal())
@@ -1247,7 +1238,6 @@ class WebSocketResponseProcessor(_ResponseStream):
         self._previous_response_id = previous_response_id
         self._pending: list[dict[str, Any]] = []
         self.outcome: str | None = None
-        self.reported_outcome: str | None = None
         self.call_ids: set[str] = set()
         self.usage: dict[str, object] | None = None
 
@@ -1264,23 +1254,14 @@ class WebSocketResponseProcessor(_ResponseStream):
     def feed(self, payload: dict[str, object]) -> list[dict[str, object]]:
         """Consume one decoded provider event without transport framing."""
         try:
-            # A matching terminal can contain usage even if its parent or
-            # output is subsequently rejected. Never use this as a commit signal.
-            response = payload.get("response")
-            if (
-                isinstance(response, dict)
-                and self.response_id is not None
-                and response.get("id") == self.response_id
-                and response.get("status") in ("completed", "failed", "incomplete", "cancelled")
-                and payload.get("type") == f"response.{response['status']}"
-            ):
-                self.reported_outcome = response["status"]
-                self.usage = _response_usage(response.get("usage"))
             sanitized = self._validator.accept_websocket(
                 payload, previous_response_id=self._previous_response_id
             )
-            if self._validator.identity is not None:
-                _check_subscription_model(self._handler, self._validator.identity[1])
+            response = payload.get("response")
+            if isinstance(response, dict):
+                usage = _response_usage(response.get("usage"))
+                if usage is not None:
+                    self.usage = usage
             if sanitized is not None:
                 self._pending.clear()
                 # Apply the same sequence offset as for ordinary events.
@@ -1487,7 +1468,6 @@ def process_response_chunk(
         if handler.copilot_stream is None or handler.response_format != "sse":
             raise InvalidReversalError("invalid completion stream")
         transformed = handler.copilot_stream.feed(chunk, final=end_of_stream)
-        handler.response_incomplete = handler.copilot_stream.incomplete
     elif handler.response_api_kind in {"anthropic", "google"}:
         from agentgateway_extproc.lib.pipeline.native_response import (
             NativeSseProcessor,

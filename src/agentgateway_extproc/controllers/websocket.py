@@ -17,11 +17,9 @@ from aiohttp import web
 from agentgateway_extproc.config.settings import MAX_REQUEST_BYTES, Settings
 from agentgateway_extproc.lib.docling import DoclingClient
 from agentgateway_extproc.lib.engine.client import EngineClient
-from agentgateway_extproc.lib.gateway_tls import GATEWAY, websocket_context
 from agentgateway_extproc.lib.http import create_mtls_context, create_session
 from agentgateway_extproc.lib.json_limits import strict_json_loads
 from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
-from agentgateway_extproc.lib.operation_events import SocketAttempt, decision, failure_reason
 from agentgateway_extproc.lib.pipeline.conversation import ConversationState, ResponseOperation
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
 from agentgateway_extproc.lib.websocket_admission import WebSocketAdmission
@@ -122,14 +120,7 @@ class WebSocketListener:
     async def start(self) -> None:
         """Expose the listener only after the admission service is initialized."""
         await self._runner.setup()
-        # A plaintext test origin must never expose the handoff beyond loopback.
-        secure = self.settings.websocket.gateway_url.startswith("wss://")
-        await web.TCPSite(
-            self._runner,
-            "0.0.0.0" if secure else "127.0.0.1",
-            self.settings.websocket.port,
-            ssl_context=websocket_context() if secure else None,
-        ).start()
+        await web.TCPSite(self._runner, "0.0.0.0", self.settings.websocket.port).start()
         self.ready = True
 
     async def drain(self) -> None:
@@ -158,16 +149,9 @@ class WebSocketListener:
             await self.admission.close()
 
     async def _accept(self, request: web.BaseRequest) -> web.StreamResponse:
-        if self.settings.websocket.gateway_url.startswith("wss://"):
-            peer = request.transport.get_extra_info("peercert") if request.transport else None
-            if not peer or peer.get("subject") != ((("commonName", GATEWAY),),):
-                decision(None, uuid4().hex, "admission", "invalid_peer")
-                return web.json_response(_ERROR, status=403)
         if not isinstance(request, web.Request) or request.method != "GET":
-            decision(None, uuid4().hex, "admission", "invalid_request")
             return web.json_response(_ERROR, status=400)
         if not self.ready or len(self._connections) >= self.settings.websocket.max_connections:
-            decision(None, uuid4().hex, "admission", "unavailable")
             return web.json_response(_ERROR, status=503)
         session = _Session(self, request)
         self._connections.add(session)
@@ -193,7 +177,6 @@ class _Session:
         self.state = ConversationState()
         self.handler: StreamHandler | None = None
         self.operation: ResponseOperation | None = None
-        self.attempt: SocketAttempt | None = None
         self.idle = asyncio.timeout(self.settings.websocket.idle_seconds)
 
     async def run(self, request: web.Request) -> web.StreamResponse:
@@ -203,24 +186,19 @@ class _Session:
             or "Sec-WebSocket-Protocol" in request.headers
             or not self.client.can_prepare(request)
         ):
-            decision(None, uuid4().hex, "admission", "invalid_upgrade")
             return web.json_response(_ERROR, status=400)
         try:
             async with asyncio.timeout(10):
                 self.connection = await self.listener.admission.accept(request)
-                context = self.connection.envelope.request_context
-                if not re.fullmatch(r"[a-f0-9]{64}", context.policy_revision):
-                    decision(None, uuid4().hex, "admission", "invalid_revision")
+                revision = self.connection.envelope.request_context.policy_revision
+                if not re.fullmatch(r"[a-f0-9]{64}", revision):
                     return web.json_response(_ERROR, status=403)
                 await self.client.prepare(request)
         except GatewayPolicyError as exc:
-            decision(None, uuid4().hex, "admission", exc.code)
             return web.json_response(_ERROR, status=exc.status_code)
         except Exception:  # noqa: BLE001 - prevent handshake details reaching server logs
-            decision(None, uuid4().hex, "admission", "unavailable")
             return web.json_response(_ERROR, status=503)
 
-        decision(context, context.request_id, "admission", "accepted")
         active_websockets.inc()
         try:
             async with asyncio.timeout(self.settings.websocket.max_lifetime_seconds), self.idle:
@@ -248,15 +226,6 @@ class _Session:
             dispatch: asyncio.Task[None] | None = None
             async for message in self.client:
                 if (
-                    self.attempt is not None
-                    and message.type == aiohttp.WSMsgType.TEXT
-                    and _decode(message.data) == {"type": "response.cancel"}
-                ):
-                    # Stop both ends without forwarding client controls or
-                    # asserting cancellation by the provider.
-                    self.attempt.reason = "client_cancelled"
-                    raise ConnectionError
-                if (
                     not self.listener.ready
                     or message.type != aiohttp.WSMsgType.TEXT
                     or len(message.data.encode()) > self.settings.max_request_bytes
@@ -264,14 +233,6 @@ class _Session:
                     or (dispatch is not None and not dispatch.done())
                     or self.listener.operations.locked()
                 ):
-                    decision(
-                        self.connection.envelope.request_context,
-                        self.connection.envelope.request_context.request_id,
-                        "operation",
-                        "invalid_or_busy",
-                        operation_id=str(uuid4()),
-                        result="blocked",
-                    )
                     raise GatewayPolicyError("invalid_request")
                 await self.listener.operations.acquire()
                 active_websocket_operations.inc()
@@ -279,54 +240,23 @@ class _Session:
                     self.listener.client,
                     self.settings,
                     self.listener.docling,
-                    correlation_id=str(uuid4()),
+                    correlation_id=uuid4().hex,
                 )
-                self.attempt = SocketAttempt()
                 self.idle.reschedule(None)
-                dispatch = tasks.create_task(
-                    self._dispatch(message.data, self.handler, tasks, self.attempt)
-                )
+                dispatch = tasks.create_task(self._dispatch(message.data, self.handler, tasks))
                 del message
             # Interrupt any scan, provider read or blocked write on disconnect.
-            if self.attempt is not None:
-                self.attempt.reason = "client_disconnected"
             raise ConnectionError
 
-    async def _dispatch(
-        self,
-        text: str,
-        handler: StreamHandler,
-        tasks: asyncio.TaskGroup,
-        attempt: SocketAttempt,
-    ) -> None:
-        try:
-            await self._send_create(text, handler, tasks, attempt)
-        except Exception as exc:
-            attempt.reason = failure_reason(exc)
-            raise
-
-    async def _send_create(
-        self,
-        text: str,
-        handler: StreamHandler,
-        tasks: asyncio.TaskGroup,
-        attempt: SocketAttempt,
-    ) -> None:
+    async def _dispatch(self, text: str, handler: StreamHandler, tasks: asyncio.TaskGroup) -> None:
         connection = self.connection
-        create = _decode(text)
-        attempt.generate = create.get("generate") is not False
-        model = create.get("model")
-        if not isinstance(model, str):
-            raise GatewayPolicyError("invalid_request")
-        destination = connection.envelope.resolve_model(model).dispatch_destination_id
-        await self.listener.admission.revalidate(connection, destination=destination)
-        attempt.stage = "inspection"
+        await self.listener.admission.revalidate(connection)
         handler.admission = connection.envelope
         handler.destination_policy = connection.envelope.destination_policy
         handler.request_headers[":path"] = connection.path
         context = connection.envelope.request_context
         handler.notice_preferences = await self.listener.preferences.get(context)
-        operation = await self.state.prepare(handler, create)
+        operation = await self.state.prepare(handler, _decode(text))
         approved = _encode(operation.payload, self.settings.max_transformed_request_bytes)
         if self.provider is None:
             origin = self.settings.websocket.gateway_url.rstrip("/")
@@ -337,9 +267,7 @@ class _Session:
             if context.upstream_authority is not None:
                 path += f"/{context.upstream_authority}"
             # The upgrade itself discloses provider credentials, even without a create.
-            attempt.stage = "revalidation"
-            await self.listener.admission.revalidate(connection, destination=destination)
-            attempt.stage = "provider_upgrade"
+            await self.listener.admission.revalidate(connection)
             async with asyncio.timeout(10):
                 self.provider = await self.listener.pool.ws_connect(
                     origin + path,
@@ -347,23 +275,17 @@ class _Session:
                     max_msg_size=self.settings.max_response_bytes + 1,
                 )
             tasks.create_task(self._read_provider(self.provider))
-        attempt.stage = "revalidation"
-        await self.listener.admission.revalidate(connection, destination=destination)
+        if context.credential_id is not None:
+            await self.listener.admission.check_key(connection)
+        await self.listener.admission.revalidate(connection)
         self.operation = operation
         self._refresh_idle()
-        attempt.stage = "dispatch"
-        attempt.dispatched = None
         async with asyncio.timeout(self.settings.websocket.idle_seconds):
             await self.provider.send_str(approved)
-        if attempt.dispatched is None:
-            attempt.dispatched = True
-            attempt.stage = "provider_response"
 
     async def _read_provider(self, provider: aiohttp.ClientWebSocketResponse) -> None:
         async for message in provider:
             if message.type != aiohttp.WSMsgType.TEXT:
-                if self.attempt is not None and self.handler is not None:
-                    self.attempt.reject_response(self.handler)
                 raise GatewayPolicyError("invalid_request")
             await self._process_event(message.data)
             del message
@@ -375,41 +297,18 @@ class _Session:
     async def _process_event(self, data: str) -> None:
         operation = self.operation
         handler = self.handler
-        attempt = self.attempt
-        if operation is None or handler is None or attempt is None:
+        if operation is None or handler is None:
             raise GatewayPolicyError("invalid_request")
-        # A response can arrive while a successful send is draining its write buffer.
-        attempt.dispatched = True
-        attempt.stage = "provider_response"
         self._refresh_idle()
         handler.response_encoded_bytes += len(data.encode())
         if handler.response_encoded_bytes > self.settings.max_response_bytes:
-            attempt.reject_response(handler)
             raise GatewayPolicyError("invalid_request")
-        try:
-            output = await operation.feed(_decode(data))
-        except Exception:
-            attempt.reject_response(handler)
-            raise
-        if operation.processor.terminal:
-            attempt.validation = "accepted"
-        partial = bool(handler.response_emitted_bytes)
-        for event in output:
-            attempt.stage = "delivery"
-            attempt.reason = "delivery_failed"
-            attempt.delivery = "partial" if handler.response_emitted_bytes else "failed"
+        for event in await operation.feed(_decode(data)):
             remaining = self.settings.max_response_bytes - handler.response_emitted_bytes
             text = _encode(event, remaining)
-            await self.client.send_str(text)
             handler.response_emitted_bytes += len(text.encode())
-            attempt.delivery = "partial"
-            attempt.reason = "interrupted"
+            await self.client.send_str(text)
         if operation.processor.terminal:
-            attempt.reason = operation.processor.outcome or "unknown"
-            if attempt.reason == "completed":
-                attempt.delivery = "delivered"
-            elif attempt.reason in {"error", "failed"}:
-                attempt.delivery = "partial" if partial else "failed"
             self._finish()
 
     def _refresh_idle(self) -> None:
@@ -418,9 +317,6 @@ class _Session:
 
     def _finish(self) -> None:
         if self.handler is not None:
-            if self.attempt is not None:
-                self.attempt.finish(self.connection, self.handler, self.operation)
-                self.attempt = None
             self.handler.clear_sensitive_state()
             self.handler = None
             self.operation = None

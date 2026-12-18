@@ -94,11 +94,14 @@ async def process_native_request(  # noqa: C901
             request = cast(
                 AnthropicRequest | GoogleRequest, _literalize_request_placeholders(request)
             )
-        handler.request_nonce = secrets.token_bytes(32) if handler.conversation_id is None else None
+        conversation = handler.request_headers.get("x-session-id") or handler.request_headers.get(
+            "x-conversation-id"
+        )
+        handler.request_nonce = secrets.token_bytes(32) if conversation is None else None
         key = make_session_key(
-            context,
-            request,
-            conversation_id=handler.conversation_id,
+            admission.destination_policy,
+            request.model_copy(update={"model": context.destination_id}),
+            conversation_id=conversation,
             request_nonce=handler.request_nonce,
         )
         reply = await handler.client.analyze_request(

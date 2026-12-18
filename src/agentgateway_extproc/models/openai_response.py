@@ -1,6 +1,5 @@
 """Inspection-owned content shapes with bounded, extensible provider metadata."""
 
-import re
 from typing import Annotated, Literal
 
 from neurwerk_request_segments.models import (
@@ -9,57 +8,8 @@ from neurwerk_request_segments.models import (
     ResponseMessagePhase,
 )
 from neurwerk_request_segments.reasoning import ChatReasoning, ResponseReasoning, SummaryText
-from pydantic import (
-    AfterValidator,
-    BaseModel,
-    ConfigDict,
-    Field,
-    TypeAdapter,
-    ValidationInfo,
-    field_validator,
-)
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-COPILOT_RESPONSES = "github-copilot-responses-v1"
-_REQUEST_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32}")
-_PROVIDER_TOKEN = re.compile(r"[a-zA-Z0-9._:+/=-]{1,256}")
-
-
-def valid_copilot_headers(value: object, *, request: bool) -> bool:
-    """Keep distinct, case-unique CAPI headers in the JSON operation, never HTTP."""
-    allowed = (
-        {"x-agent-task-id", "x-request-id"}
-        if request
-        else {"x-github-copilot-request-te", "x-github-request-id", "x-request-id"}
-    )
-    pattern = _REQUEST_ID if request else _PROVIDER_TOKEN
-    if not isinstance(value, dict) or len(value) > len(allowed):
-        return False
-    for key, item in value.items():
-        if (
-            not isinstance(key, str)
-            or not key.isascii()
-            or key.lower() not in allowed
-            or not isinstance(item, str)
-            or not pattern.fullmatch(item)
-        ):
-            return False
-        allowed.remove(key.lower())
-    return True
-
-
-def _response_handle(value: str, info: ValidationInfo) -> str:
-    # Only the trusted Responses profile can widen opaque response and item IDs.
-    if info.context == COPILOT_RESPONSES:
-        if not value.isascii() or not value.isprintable() or " " in value:
-            raise ValueError("invalid opaque response handle")  # noqa: TRY003
-    elif len(value) > 256:
-        raise ValueError("response handle too long")  # noqa: TRY003
-    return value
-
-
-type ResponseHandle = Annotated[
-    str, Field(min_length=1, max_length=1024), AfterValidator(_response_handle)
-]
 type Identifier = Annotated[str, Field(min_length=1, max_length=256)]
 type Count = Annotated[int, Field(ge=0)]
 type OutputIndex = Annotated[int, Field(ge=0, le=255)]
@@ -220,7 +170,7 @@ class OutputMessage(ResponseModel):
     """A native Responses assistant message."""
 
     type: Literal["message"]
-    id: ResponseHandle
+    id: Identifier
     role: Literal["assistant"]
     status: ItemStatus
     phase: ResponseMessagePhase | None = None
@@ -241,7 +191,7 @@ class OutputFunction(ResponseModel):
 class OutputReasoning(ResponseReasoning):
     """A response-side reasoning item has an identity for stream integrity."""
 
-    id: ResponseHandle
+    id: Identifier
 
 
 type OutputItem = Annotated[
@@ -276,17 +226,10 @@ class ReflectedFunctionTool(EngineResponseToolDefinition):
     output_schema: None = None
 
 
-class CopilotPromptCache(ResponseModel):
-    """Cache negotiation cannot introduce a comparison response or prewarm request."""
-
-    mode: Literal["implicit", "explicit"]
-    ttl: Literal["30m", "12h"] = "30m"
-
-
 class ResponseEnvelope(MetadataEnvelope):
     """Validate output and reflected content without mirroring provider accounting."""
 
-    id: ResponseHandle
+    id: Identifier
     object: Literal["response"]
     created_at: Count
     completed_at: Count | None = None
@@ -311,7 +254,6 @@ class ResponseEnvelope(MetadataEnvelope):
     safety_identifier: str | None = Field(default=None, max_length=256)
     prompt_cache_key: str | None = Field(default=None, max_length=256)
     prompt_cache_retention: Identifier | None = None
-    prompt_cache_options: CopilotPromptCache | None = None
     metadata: (
         Annotated[
             dict[Annotated[str, Field(max_length=64)], Annotated[str, Field(max_length=512)]],
@@ -319,16 +261,6 @@ class ResponseEnvelope(MetadataEnvelope):
         ]
         | None
     ) = None
-
-    @field_validator("prompt_cache_options")
-    @classmethod
-    def qualify_cache_options(
-        cls, value: CopilotPromptCache | None, info: ValidationInfo
-    ) -> CopilotPromptCache | None:
-        """Only the Copilot profile admits structured cache options."""
-        if value is not None and info.context != COPILOT_RESPONSES:
-            raise ValueError("unqualified prompt cache options")  # noqa: TRY003
-        return value
 
 
 class ResponsesResponse(ResponseEnvelope):
@@ -361,31 +293,6 @@ class WebSocketError(ResponseModel):
     status: Annotated[int, Field(ge=400, le=599)] | None = None
     sequence_number: Count | None = None
     error: ProviderError
-
-
-class CopilotQuotaSnapshot(ResponseModel):
-    """Validate CAPI failure facts before replacing the error with a fixed message."""
-
-    entitlement: str = Field(pattern=r"^(?:-1|[0-9]{1,16})$")
-    percent_remaining: float = Field(ge=0, le=100)
-    overage_permitted: bool
-    overage_count: float = Field(ge=0, le=2**53 - 1)
-    has_quota: bool | None = None
-    reset_date: str | None = Field(default=None, max_length=40, pattern=r"^[0-9T:Z.+-]+$")
-
-
-class CopilotWebSocketError(WebSocketError):
-    """Only nested Copilot errors may carry bounded per-model quota snapshots."""
-
-    copilot_quota_snapshots: dict[MetadataToken, CopilotQuotaSnapshot] | None = Field(
-        default=None, max_length=32
-    )
-
-
-class CopilotUsage(ResponseModel):
-    """CAPI reports its charge on the completion event, outside Responses usage."""
-
-    total_nano_aiu: int = Field(ge=0, le=2**63 - 1)
 
 
 class StreamError(ResponseModel):
@@ -488,14 +395,14 @@ class MetadataEvent(ResponseEvent):
     """Response-scoped moderation and safety facts, separate from output content."""
 
     type: Literal["response.metadata"]
-    response_id: ResponseHandle
+    response_id: Identifier
     metadata: ModerationMetadata | SafetyBufferingMetadata
 
 
 class ItemCoordinate(ResponseEvent):
     """Coordinate an event with its already opened output item."""
 
-    item_id: ResponseHandle
+    item_id: Identifier
     output_index: OutputIndex
 
 
