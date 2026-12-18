@@ -9,6 +9,7 @@ import time
 from contextlib import suppress
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+from uuid import UUID
 
 import pytest
 from aiohttp import ClientConnectionError, ClientSession, WSMsgType, web
@@ -33,11 +34,8 @@ from agentgateway_extproc.lib.pipeline.mcp_sources import collect_sources, sourc
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
 from agentgateway_extproc.lib.session import make_session_key
 from agentgateway_extproc.lib.websocket_admission import WebSocketAdmission
-from agentgateway_extproc.models.admission import COPILOT_SUBSCRIPTION
-from agentgateway_extproc.models.destination import (
-    McpDestinationPolicy,
-    ModelDestinationPolicy,
-)
+from agentgateway_extproc.models.admission import COPILOT_SUBSCRIPTION, metadata_from_request
+from agentgateway_extproc.models.destination import McpDestinationPolicy
 from agentgateway_extproc.models.engine import EngineMcpRequest
 from agentgateway_extproc.models.exceptions import (
     GatewayPolicyError,
@@ -58,6 +56,7 @@ from .conftest import (
     response_body,
     response_headers,
 )
+from .openai_fixtures import stream_events
 from .test_mcp_modern import modern_headers, modern_request
 
 
@@ -84,7 +83,7 @@ def test_ws_gateway_accepts_secure_service_and_loopback(origin):
 
 @pytest.fixture
 def ws_upgrade(tmp_path):
-    envelope = json.loads((Path(__file__).parent / "fixtures/admission-v6.json").read_text())
+    envelope = json.loads((Path(__file__).parent / "fixtures/admission-v7.json").read_text())
     context = envelope["request_context"]
     prefix = "/override/bindings/openai-api"
     context.update(
@@ -176,9 +175,12 @@ async def test_ws_rechecks_expiry_and_exact_policy_after_inspection(ws_upgrade):
         await admission.revalidate(connection)
 
 
-def _key_handoff(handoff):
+def _key_handoff(handoff, kind="personal"):
     handoff["request_context"].update(
-        credential_context_version="1", credential_kind="personal", credential_id="synthetic-key"
+        identity_source="neurwerk-api-key",
+        credential_context_version="1",
+        credential_kind=kind,
+        credential_id="synthetic-key",
     )
     handoff.update(app_id=None, expires_at=None, key_proof=f"{int(time.time()) + 60}." + "a" * 64)
 
@@ -240,9 +242,87 @@ async def test_ws_copilot_origin_and_explicit_grants(ws_upgrade):
         await admission.accept(request())
 
 
-def _ws_gateway(case, handoff, file, events):
+@pytest.mark.parametrize("proof", ["jwt", "key"])
+async def test_ws_github_attribution_cannot_borrow_platform_proof(ws_upgrade, proof):
+    admission, handoff, request, file = ws_upgrade
+    _copilot_origins(handoff, file, "api.githubcopilot.com")
+    handoff["request_context"].update(
+        identity_source="github-account",
+        identity_assurance="provider-attributed",
+        identity_mode="linked",
+        client_user_id="gh:v1:" + "a" * 64,
+        credential_context_version=None,
+        credential_id=None,
+        credential_kind=None,
+    )
+    if proof == "jwt":
+        handoff.update(key_proof=None, app_id="agentgateway", expires_at=time.time() + 60)
+    with pytest.raises(GatewayPolicyError):
+        await admission.accept(request())
+
+
+_send_provider = web.WebSocketResponse.send_str
+_CLIENT_STOP = {"client_cancelled", "client_disconnected"}
+_STREAM_CASES = {
+    "completed",
+    "delivery_failed",
+    "duplicate",
+    "late_mismatch",
+    "late_error",
+    *_CLIENT_STOP,
+}
+
+
+async def _respond(socket, case, turn, received):
+    if case == "malformed":
+        await socket.send_str('{"type":"not-an-event","private":"sentinel"}')
+    elif case in _STREAM_CASES and turn <= 2:
+        frames = stream_events("responses", text="Safe! " + REVERSIBLE_TOKEN)
+        frames[-1]["response"]["usage"]["input_tokens_details"].update(
+            cached_tokens=7, cache_write_tokens=3
+        )
+        if case == "late_mismatch":
+            frames[-1]["response"]["previous_response_id"] = "unrelated-parent"
+        for frame in frames:
+            if turn == 2 and "response" in frame:
+                frame["response"].update(id="child", previous_response_id="resp-example")
+            await _send_provider(socket, json.dumps(frame))
+            if frame["type"] == "response.output_text.delta":
+                await asyncio.wait_for(received.wait(), 2)
+                if case in _CLIENT_STOP:
+                    return
+                if case == "late_error":
+                    await socket.send_json(
+                        {
+                            "type": "error",
+                            "sequence_number": frame["sequence_number"] + 1,
+                            "message": "sentinel",
+                        }
+                    )
+                    return
+        if case == "duplicate":
+            await _send_provider(socket, json.dumps(frames[-1]))
+    else:
+        event = '{"type":"error","sequence_number":0,"message":"synthetic"}'
+        await socket.send_str(event.ljust(1024 + (case == "response_over")))
+
+
+async def _serve_creates(socket, case, events, received):
+    async for message in socket:
+        events.append("message")
+        turn = events.count("message")
+        assert message.json()["model"] == "provider-chat"
+        if case == "interrupted":
+            break
+        if case == "completed" and turn == 2:
+            assert message.json()["input"] == "Continue"
+            assert message.json()["previous_response_id"] == "resp-example"
+        await _respond(socket, case, turn, received)
+
+
+def _ws_gateway(case, handoff, file, events, received):
     if case.startswith("key_"):
-        _key_handoff(handoff)
+        _key_handoff(handoff, kind="managed" if case == "key_managed" else "personal")
     elif case.endswith(".githubcopilot.com"):
         _copilot_origins(handoff, file, case)
         handoff["request_context"]["permissions"].append("model:example-chat:invoke")
@@ -262,6 +342,11 @@ def _ws_gateway(case, handoff, file, events):
         events.append("refresh" if valid else "unexpected")
         if case == "key_redirect":
             return web.Response(status=307, headers={"Location": "/other"})
+        if case == "key_catalog_changed":
+            file.write_text(file.read_text() + "\n")
+        revoked_at = {"key_revoked_after_scan": 2, "key_revoked_after_open": 3}.get(case)
+        if events.count("refresh") == revoked_at:
+            return web.Response(status=403)
         return web.Response(status={"key_denied": 403, "key_unavailable": 503}.get(case, 204))
 
     async def provider(upgrade):
@@ -279,11 +364,7 @@ def _ws_gateway(case, handoff, file, events):
         events.append("upgrade" if valid else "unexpected")
         socket = web.WebSocketResponse()
         await socket.prepare(upgrade)
-        async for message in socket:
-            events.append("message")
-            assert message.json()["model"] == "provider-chat"
-            event = '{"type":"error","sequence_number":0,"message":"synthetic"}'
-            await socket.send_str(event.ljust(1024 + (case == "response_over")))
+        await _serve_creates(socket, case, events, received)
         return socket
 
     app = web.Application()
@@ -292,16 +373,99 @@ def _ws_gateway(case, handoff, file, events):
     return ProviderServer(app)
 
 
+async def _read_turn(socket, received, *, case="completed"):
+    received.clear()
+    assert (await socket.receive_json())["type"] == "response.created"
+    text = ""
+    while True:
+        frame = await socket.receive_json()
+        assert "<REV_" not in str(frame)
+        if frame["type"] == "response.output_text.delta":
+            text += frame["delta"]
+            if "Safe! " in text:
+                received.set()
+                if case == "client_disconnected":
+                    await socket.close()
+                    return
+                if case == "client_cancelled":
+                    await socket.send_json({"type": "response.cancel"})
+        elif frame["type"] == "error":
+            assert "Safe! " in text and "sentinel" not in str(frame)
+            assert case in {"delivery_failed", "late_mismatch", "late_error", "client_cancelled"}
+            expected = "server_error" if case == "late_error" else "operation_rejected"
+            assert frame["error"]["code"] == expected
+            return
+        elif frame["type"] == "response.completed":
+            assert case in {"completed", "duplicate"} and "Safe! Jane Doe" in text
+            assert frame["response"]["output"][0]["content"][0]["text"] == text
+            return
+
+
+async def _exercise_stream(socket, create, case, received, engine_reply):
+    await socket.send_str(create)
+    await _read_turn(socket, received, case=case)
+    if case == "completed":
+        engine_reply.update(
+            decision="pass",
+            entities=[],
+            entity_counts={},
+            applied_actions=[],
+            reversal={},
+            request={"model": "test", "input": "Continue"},
+            report={"rows": []},
+        )
+        await socket.send_json(
+            json.loads(create) | {"input": "Continue", "previous_response_id": "resp-example"}
+        )
+        await _read_turn(socket, received)
+        await socket.send_json(json.loads(create) | {"input": "Continue"})
+        assert (await socket.receive_json())["error"]["code"] == "server_error"
+    elif case == "duplicate":
+        assert (await socket.receive_json())["error"]["code"] == "operation_rejected"
+
+
+async def _fail_terminal(socket, text, *args, **kwargs):
+    if json.loads(text)["type"] == "response.completed":
+        raise ConnectionError
+    await _send_provider(socket, text, *args, **kwargs)
+
+
+async def _check_size_rejection(socket, create, case):
+    if case == "upload_over":
+        # The reader rejects the frame header before the writer finishes.
+        with suppress(ConnectionError, ClientConnectionError):
+            await socket.send_str(create.ljust(5 * MEBIBYTE + 1))
+        reply = await socket.receive()
+        assert reply.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR}
+    else:
+        await socket.send_str(create.ljust(1025))
+        reply = await socket.receive()
+        assert reply.type == WSMsgType.CLOSE and reply.data == 1009
+
+
 @pytest.mark.parametrize(
     "case",
     [
         "changed",
         "exact",
+        "malformed",
+        "interrupted",
+        "client_cancelled",
+        "client_disconnected",
+        "late_mismatch",
+        "late_error",
+        "completed",
+        "duplicate",
+        "delivery_failed",
         "request_over",
         "upload_over",
         "response_over",
         "key_allowed",
+        "key_managed",
         "key_denied",
+        "key_catalog_changed",
+        "key_revoked_after_scan",
+        "key_revoked_after_open",
         "key_unavailable",
         "key_redirect",
         "api.githubcopilot.com",
@@ -309,9 +473,10 @@ def _ws_gateway(case, handoff, file, events):
     ],
 )
 async def test_ws_listener_dispatch_boundary(
-    ws_upgrade, engine_client, unused_tcp_port, monkeypatch, caplog, case
+    ws_upgrade, engine_client, engine_reply, unused_tcp_port, monkeypatch, caplog, case
 ):
     _, handoff, request, file = ws_upgrade
+    caplog.set_level("INFO", logger="agentgateway_extproc.lib.operation_events")
     events = []
     prepare = ConversationState.prepare
 
@@ -322,16 +487,26 @@ async def test_ws_listener_dispatch_boundary(
 
     if case == "changed":
         monkeypatch.setattr(ConversationState, "prepare", change_after_scan)
+    if case == "delivery_failed":
+        monkeypatch.setattr(web.WebSocketResponse, "send_str", _fail_terminal)
 
-    server = _ws_gateway(case, handoff, file, events)
+    received = asyncio.Event()
+    server = _ws_gateway(case, handoff, file, events, received)
     copilot = case.endswith(".githubcopilot.com")
-    key_allowed = copilot or case == "key_allowed"
+    key_allowed = copilot or case in {"key_allowed", "key_managed"}
+    analyze = engine_client.analyze_request
+
+    async def record_scan(*args, **kwargs):
+        events.append("scan")
+        return await analyze(*args, **kwargs)
+
+    monkeypatch.setattr(engine_client, "analyze_request", record_scan)
     await server.start_server(max_field_size=17 * 1024)
     async with server, ClientSession() as client, asyncio.timeout(10):
         settings = Settings(
             max_request_bytes=64 * MEBIBYTE if case in {"exact", "upload_over"} else 1024,
             grpc_max_receive_message_bytes=65 * MEBIBYTE,
-            max_response_bytes=1024,
+            max_response_bytes=16_384 if case in _STREAM_CASES else 1024,
             websocket=WebSocketSettings(
                 enabled=True,
                 port=unused_tcp_port,
@@ -364,16 +539,10 @@ async def test_ws_listener_dispatch_boundary(
                 create = json.dumps(
                     {"type": "response.create", "model": model, "input": "Jane Doe"}
                 )
-                if case == "upload_over":
-                    # The reader rejects the frame header before the writer finishes.
-                    with suppress(ConnectionError, ClientConnectionError):
-                        await socket.send_str(create.ljust(5 * MEBIBYTE + 1))
-                    reply = await socket.receive()
-                    assert reply.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR}
-                elif case == "request_over":
-                    await socket.send_str(create.ljust(1025))
-                    reply = await socket.receive()
-                    assert reply.type == WSMsgType.CLOSE and reply.data == 1009
+                if case in {"upload_over", "request_over"}:
+                    await _check_size_rejection(socket, create, case)
+                elif case in _STREAM_CASES:
+                    await _exercise_stream(socket, create, case, received, engine_reply)
                 else:
                     await socket.send_str(create.ljust(5 * MEBIBYTE if case == "exact" else 1024))
                     accepted = key_allowed or case == "exact"
@@ -386,12 +555,94 @@ async def test_ws_listener_dispatch_boundary(
             await listener.close()
     if case == "changed":
         assert file.read_text().endswith("\n")
-    if "key_proof" in handoff:
-        assert events == ["upgrade"] + (["refresh", "message"] * 2 if key_allowed else ["refresh"])
-    elif case in {"exact", "response_over"}:
-        assert events == ["upgrade", "message"]
-    else:
-        assert not events
+    _check_dispatch_log(case, events, caplog, handoff)
+    before_open = ["refresh", "scan", "refresh"]
+    before_send = [*before_open, "upgrade", "refresh"]
+    allowed = [*before_send, "message", *before_open, "message"]
+    assert events == {
+        "changed": ["scan"],
+        "exact": ["scan", "upgrade", "message"],
+        "interrupted": ["scan", "upgrade", "message"],
+        "malformed": ["scan", "upgrade", "message"],
+        "completed": ["scan", "upgrade", "message", "scan", "message", "scan", "message"],
+        "response_over": ["scan", "upgrade", "message"],
+        "key_denied": ["refresh"],
+        "key_catalog_changed": ["refresh"],
+        "key_redirect": ["refresh"],
+        "key_unavailable": ["refresh"],
+        "key_revoked_after_scan": before_open,
+        "key_revoked_after_open": before_send,
+    }.get(
+        case,
+        allowed if key_allowed else ["scan", "upgrade", "message"] if case in _STREAM_CASES else [],
+    )
+
+
+def _check_dispatch_log(case, events, caplog, handoff):
+    logs = [
+        record.message
+        for record in caplog.records
+        if record.name == "agentgateway_extproc.lib.operation_events"
+    ]
+    assert logs
+    for private in (
+        "Jane Doe",
+        "sentinel",
+        "Bearer",
+        "resp-example",
+        "unrelated-parent",
+        "msg_synthetic",
+        "permissions",
+        "client_user_id",
+        handoff.get("key_proof") or "key_proof",
+    ):
+        assert private not in "".join(logs)
+    audit = [json.loads(line) for line in logs]
+    usage = [entry["studio_websocket"] for entry in audit if "studio_websocket" in entry]
+    assert len(usage) == len({UUID(event["id"]) for event in usage}) == events.count("message")
+    for event in usage:
+        dims = event["dimensions"]
+        assert event["id"] != handoff["request_context"]["request_id"]
+        assert dims["identity_source"] == handoff["request_context"]["identity_source"]
+        assert dims["resolved_model"] == "provider-chat" and dims["transport"] == "websocket"
+        if case.endswith(".githubcopilot.com"):
+            assert dims["billing_classification"] == "subscription"
+    if case.startswith("key_revoked"):
+        assert audit[-1]["stage"] == "revalidation" and audit[-1]["dispatched"] is False
+        assert audit[-1]["studio_inspection"]["outcome"] == "blocked" and not usage
+    _check_stream_evidence(case, audit, usage)
+
+
+def _check_stream_evidence(case, audit, usage):
+    if case in {"completed", "duplicate", "delivery_failed"}:
+        first = usage[0]
+        assert first["validation"] == "accepted" and first["provider_outcome"] == "completed"
+        assert first["delivery"] == ("partial" if case == "delivery_failed" else "delivered")
+        assert first["usage_evidence"] == "validated" and first["total_tokens"] == 30
+        assert first["cache_read_tokens"] == 7 and first["cache_write_tokens"] == 3
+    if case == "completed":
+        assert [row["inspection"] for row in audit if "studio_websocket" in row] == [
+            "masked",
+            "allowed",
+            "allowed",
+        ]
+    if case in _CLIENT_STOP or case == "late_error":
+        assert usage[0]["delivery"] == "partial" and usage[0]["usage_evidence"] == "unavailable"
+        assert usage[0]["provider_outcome"] == ("failed" if case == "late_error" else "unknown")
+        if case in _CLIENT_STOP:
+            assert audit[-1]["outcome"] == case and usage[0]["validation"] == "unknown"
+    if case == "late_mismatch":
+        assert usage[0]["provider_outcome"] == "completed" and usage[0]["validation"] == "rejected"
+        assert usage[0]["usage_evidence"] == "unvalidated" and usage[0]["total_tokens"] == 30
+        assert usage[0]["delivery"] == "partial"
+    if case in {"completed", "key_allowed"}:
+        assert usage[-1]["provider_outcome"] == "failed"
+        assert usage[-1]["delivery"] == "failed" and usage[-1]["usage_evidence"] == "unavailable"
+        assert "total_tokens" not in usage[-1]
+    if case == "malformed":
+        assert usage[0]["validation"] == "rejected" and usage[0]["delivery"] == "withheld"
+    if case == "interrupted":
+        assert usage[0]["provider_outcome"] == "unknown" and "total_tokens" not in usage[0]
 
 
 @pytest.mark.parametrize(
@@ -407,6 +658,28 @@ async def test_ws_listener_dispatch_boundary(
 async def test_ws_denies_unbound_context_and_mixed_identity(ws_upgrade, change):
     admission, handoff, request, _ = ws_upgrade
     handoff["request_context"].update(change)
+    with pytest.raises(GatewayPolicyError):
+        await admission.accept(request())
+
+
+async def test_ws_proof_must_match_explicit_source(ws_upgrade):
+    admission, handoff, request, _ = ws_upgrade
+    jwt = {"app_id": handoff["app_id"], "expires_at": handoff["expires_at"]}
+    _key_handoff(handoff)
+    with patch.dict(handoff, jwt), pytest.raises(GatewayPolicyError):
+        await admission.accept(request())
+    with patch.dict(handoff, key_proof=None, **jwt), pytest.raises(GatewayPolicyError):
+        await admission.accept(request())
+    context = handoff["request_context"]
+    context.update(
+        identity_source="keycloak-jwt",
+        credential_context_version=None,
+        credential_kind=None,
+        credential_id=None,
+    )
+    with pytest.raises(GatewayPolicyError):
+        await admission.accept(request())
+    handoff.update(jwt)
     with pytest.raises(GatewayPolicyError):
         await admission.accept(request())
 
@@ -2245,13 +2518,7 @@ def test_session_keys_scope_principal_destination_and_mcp_session() -> None:
             "params": {"name": "search", "arguments": {"query": "safe"}},
         }
     )
-    brave = McpDestinationPolicy(
-        contract_version=1,
-        destination_kind="mcp",
-        principal_id="principal-1",
-        destination_id="brave",
-        pii_enabled=True,
-    )
+    brave = metadata_from_request(header_request(policy=mcp_policy())).resolve_mcp()
     other_destination = brave.model_copy(update={"destination_id": "other"})
     other_principal = brave.model_copy(update={"principal_id": "principal-2"})
     key = make_session_key(brave, request, mcp_session_id="session-1")
@@ -2265,12 +2532,7 @@ def test_session_keys_scope_principal_destination_and_mcp_session() -> None:
         request_nonce=b"b" * 32,
     )
 
-    model = ModelDestinationPolicy(
-        contract_version=1,
-        destination_kind="model",
-        principal_id="principal-1",
-        models={"test": True},
-    )
+    model = metadata_from_request(header_request()).resolve_model("test")
     with pytest.raises(ValueError, match="MCP destination"):
         make_session_key(model, request, mcp_session_id="session-1")
 

@@ -16,6 +16,7 @@ from typing import NoReturn, Protocol, cast, override
 from uuid import uuid4
 
 import grpc
+import grpc.aio
 
 from agentgateway_extproc.config.settings import Settings
 from agentgateway_extproc.gen import ext_proc_pb2, ext_proc_pb2_grpc
@@ -30,6 +31,7 @@ from agentgateway_extproc.lib.native_admission import (
     NativeRequestError,
 )
 from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
+from agentgateway_extproc.lib.operation_events import decision, failure_reason, http_decision
 from agentgateway_extproc.lib.pipeline.diagnostics import (
     diagnostic_json,
     exception_diagnostic,
@@ -50,9 +52,7 @@ from agentgateway_extproc.models.exceptions import (
     EngineUnavailableError,
     GatewayPolicyError,
     InvalidEngineReplyError,
-    InvalidReversalError,
     McpHttpError,
-    TrustedMetadataError,
 )
 
 _logger = logging.getLogger(__name__)
@@ -70,11 +70,15 @@ class StreamPhase:
     """Track whether an upstream response can still become an ImmediateResponse."""
 
     response_headers_committed: bool = False
+    received_response: bool = False
+    rejection: str | None = None
 
     def observe(self, response: ext_proc_pb2.ProcessingResponse) -> None:
         """Mark the downstream response committed when its header acknowledgement is sent."""
         if response.HasField("response_headers"):
             self.response_headers_committed = True
+        if response.HasField("immediate_response"):
+            self.rejection = f"rejected_{response.immediate_response.status.code}"
 
 
 class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
@@ -86,12 +90,15 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
         settings: Settings | None = None,
         docling: DoclingClient | None = None,
         preferences_client: NoticePreferencesClient | None = None,
+        *,
+        gateway: str | None = None,
     ) -> None:
         """Store the shared engine client used by all streams."""
         self._client = client
         self._settings = settings or Settings()
         self._docling = docling
         self._preferences_client = preferences_client
+        self._gateway = gateway
         self._active = 0
         self._buffered_bytes = 0
         self._native_body_units = 0
@@ -101,6 +108,16 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
         self, request_iterator: AsyncIterator[ext_proc_pb2.ProcessingRequest], context: object
     ) -> AsyncGenerator[ext_proc_pb2.ProcessingResponse, None]:
         """Process one Envoy bidirectional stream."""
+        if self._gateway is not None:
+            peer = cast(
+                grpc.aio.ServicerContext[
+                    ext_proc_pb2.ProcessingRequest, ext_proc_pb2.ProcessingResponse
+                ],
+                context,
+            )
+            if list(peer.auth_context().get("x509_common_name", ())) != [self._gateway.encode()]:
+                decision(None, uuid4().hex, "admission", "invalid_peer", transport="http")
+                await peer.abort(grpc.StatusCode.PERMISSION_DENIED, "Gateway certificate required")
         correlation_id = _initial_request_id(context)
         if self._active >= self._settings.grpc_maximum_concurrent_rpcs:
             yield await self._soft_overload(request_iterator, correlation_id)
@@ -245,8 +262,10 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
         try:
             async for request in request_iterator:
                 kind = request.WhichOneof("request") or "unknown"
+                phase.received_response |= kind.startswith("response_")
                 size = self._reserve_body(request)
                 if size is None:
+                    phase.rejection = "capacity_unavailable"
                     yield _overloaded(handler.correlation_id, debug=handler.debug_errors)
                     return
                 buffered_bytes += size
@@ -264,6 +283,7 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
                     # Teardown still clears the stream-local reversal state.
                     raise
                 except Exception as exc:
+                    phase.rejection = failure_reason(exc)
                     _record_dispatch_failure(handler, exc)
                     _log_committed_limit(handler, phase, exc)
                     # Current header values are available only for this failure, never retained.
@@ -298,12 +318,14 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
                     phase.observe(output)
                     yield output
             except Exception as exc:
+                phase.rejection = failure_reason(exc)
                 _record_dispatch_failure(handler, exc)
                 _log_committed_limit(handler, phase, exc)
                 output = await _failure_for_phase(context, phase, "response_eof", exc, handler)
                 self._annotate_rejection(handler, output, exc)
                 yield output
         finally:
+            http_decision(handler, response=phase.received_response, rejection=phase.rejection)
             handler.clear_sensitive_state()
             self._buffered_bytes -= buffered_bytes
             active_streams.dec()
@@ -597,7 +619,7 @@ def _failure_response(
         503,
         json.dumps(
             {
-                "error": f"Processing failed: {_failure_reason(exc)} ({exception_summary(exc)}); "
+                "error": f"Processing failed: {failure_reason(exc)} ({exception_summary(exc)}); "
                 f"request_id={handler.correlation_id}"
             }
         ),
@@ -640,7 +662,7 @@ def _record_failure(
     phase: str, exc: Exception, handler: StreamHandler, *, input_data: object = None
 ) -> None:
     """Keep normal logs concise; DEBUG adds full request and failure context."""
-    reason = _failure_reason(exc)
+    reason = failure_reason(exc)
     errors_total.labels(type="processing").inc()
     if phase in {"response_headers", "response_body", "response_trailers", "response_eof"}:
         response_failures_total.labels(phase=phase, reason=reason).inc()
@@ -668,24 +690,6 @@ def _record_failure(
             ),
             handler.request_diagnostic,
         )
-
-
-def _failure_reason(exc: Exception) -> str:
-    if isinstance(exc, GatewayPolicyError):
-        return exc.code
-    if isinstance(exc, EnginePolicyError):
-        return f"engine_{exc.code}"
-    if isinstance(exc, InvalidReversalError):
-        return "invalid_reversal"
-    if isinstance(exc, InvalidEngineReplyError):
-        return "invalid_engine_reply"
-    if isinstance(exc, EngineUnavailableError):
-        return "engine_unavailable"
-    if isinstance(exc, TrustedMetadataError):
-        return "invalid_metadata"
-    if isinstance(exc, (UnicodeError, ValueError)):
-        return "invalid_data"
-    return "internal"
 
 
 def _record_dispatch_failure(handler: StreamHandler, exc: Exception) -> None:

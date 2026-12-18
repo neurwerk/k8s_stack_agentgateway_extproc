@@ -9,14 +9,13 @@ from typing import TYPE_CHECKING
 
 from agentgateway_extproc.lib.masking.reversal import placeholder_entity_prefixes
 from agentgateway_extproc.lib.pipeline.profiles import model_profile
-from agentgateway_extproc.lib.pipeline.reasoning import reasoning_scope
 from agentgateway_extproc.lib.pipeline.request import inspect_websocket_request
 from agentgateway_extproc.lib.pipeline.response import WebSocketResponseProcessor
+from agentgateway_extproc.lib.session import inspection_scope
 from agentgateway_extproc.models.exceptions import GatewayPolicyError, InvalidEngineReplyError
 
 if TYPE_CHECKING:
     from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
-    from agentgateway_extproc.models.admission import RequestContext
 
 _MAX_PARENTS = 16
 _MAX_RESPONSE_IDS = 4096
@@ -26,23 +25,9 @@ _MAX_MAPPING_BYTES = 256 * 1024
 _WS_FIELDS = {"type", "generate", "previous_response_id", "stream_id"}
 
 
-def _scope(context: RequestContext) -> tuple[object, ...]:
-    # The controller pins application and upstream credentials for this socket.
-    return (
-        reasoning_scope(context),
-        context.credential_kind,
-        context.entry_mode,
-        context.upstream_authority,
-        context.binding_id,
-        context.destination_id,
-        context.target_credential_mode,
-        context.pii_policy.observe,
-    )
-
-
 @dataclass(frozen=True, repr=False)
 class _Parent:
-    scope: tuple[object, ...]
+    scope: str
     session_id: str
     policy_version: str | None
     sources: tuple[str, ...]
@@ -153,7 +138,7 @@ class ConversationState:
             or len(self._seen) >= _MAX_RESPONSE_IDS
         ):
             raise GatewayPolicyError("invalid_request")
-        scope = _scope(admission.resolve_model(model))
+        scope = inspection_scope(admission.resolve_model(model))
         parent = self._parents.get(previous) if previous is not None else None
         if previous is not None and (parent is None or parent.scope != scope):
             raise GatewayPolicyError("invalid_request")
@@ -175,7 +160,7 @@ class ConversationState:
         context = handler.request_context
         if (
             context is None
-            or _scope(context) != scope
+            or inspection_scope(context) != scope
             or upstream.get("model") != context.resolved_model
         ):
             raise GatewayPolicyError("unsupported_reroute")

@@ -19,8 +19,10 @@ from agentgateway_extproc.controllers.websocket import WebSocketListener
 from agentgateway_extproc.gen import ext_proc_pb2_grpc
 from agentgateway_extproc.lib.docling import DoclingClient
 from agentgateway_extproc.lib.engine.client import EngineClient
+from agentgateway_extproc.lib.gateway_tls import GATEWAY, grpc_credentials
 from agentgateway_extproc.lib.image_inspection import ImageInspectionClient
 from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
+from agentgateway_extproc.lib.operation_events import configure_events
 
 
 def main() -> None:
@@ -30,6 +32,7 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
         level=settings.log_level,
     )
+    configure_events()
     if logging.getLogger("agentgateway_extproc.lib.extraction_diagnostics").isEnabledFor(
         logging.DEBUG
     ):
@@ -70,7 +73,7 @@ async def _serve(
     client: EngineClient,
     listener: WebSocketListener | None,
 ) -> None:
-    server.add_insecure_port("[::]:9000")
+    server.add_secure_port("[::]:9000", grpc_credentials())
     await server.start()
     http_server = uvicorn.Server(
         uvicorn.Config(
@@ -130,7 +133,7 @@ def create_grpc_server(
         ),
     )
     ext_proc_pb2_grpc.add_ExternalProcessorServicer_to_server(
-        ExtProcServicer(client, settings, docling, preferences), server
+        ExtProcServicer(client, settings, docling, preferences, gateway=GATEWAY), server
     )
     return server
 
