@@ -1,4 +1,4 @@
-"""Full request and failure context for the existing DEBUG failure log."""
+"""Content-free validation and failure diagnostics."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from collections.abc import Mapping
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
-from neurwerk_request_segments import UnsupportedFeatureError
 from pydantic import ValidationError
 
 from agentgateway_extproc.lib.notice.inject import notice_title
@@ -22,6 +21,38 @@ if TYPE_CHECKING:
     from agentgateway_extproc.models.engine import EngineReply
 
 _logger = logging.getLogger(__name__)
+_FIELDS = {
+    "arguments",
+    "choices",
+    "content",
+    "count",
+    "delta",
+    "error",
+    "function",
+    "id",
+    "index",
+    "input",
+    "instructions",
+    "max_tokens",
+    "message",
+    "messages",
+    "model",
+    "name",
+    "output",
+    "output_schema",
+    "output_text",
+    "phase",
+    "response",
+    "response.completed",
+    "role",
+    "stop_reason",
+    "stream",
+    "text",
+    "tool_calls",
+    "tools",
+    "type",
+    "usage",
+}
 _CREDENTIAL = re.compile(r"authorization|api.?key|token|password|secret|cookie", re.I)
 _EXPECTED_TYPES = {
     "int_type": "integer",
@@ -96,7 +127,6 @@ def safe_diagnostic(  # noqa: C901
     for chunk in handler.request_body_chunks:
         with suppress(ValueError, UnicodeError, RecursionError):
             collect(json.loads(chunk))
-    collect(handler.failed_response)
     seen: set[int] = set()
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
@@ -135,7 +165,12 @@ def safe_diagnostic(  # noqa: C901
             )
         return item
 
-    return diagnostic_json(clean(value))
+    return json.dumps(clean(value), ensure_ascii=True, default=str)
+
+
+def _validation_path(location: tuple[int | str, ...]) -> list[int | str]:
+    """A validation location can contain a caller-supplied JSON key or union tag."""
+    return [part if isinstance(part, int) or part in _FIELDS else "*" for part in location[:16]]
 
 
 def exception_diagnostic(
@@ -154,8 +189,12 @@ def exception_diagnostic(
             # Validator messages and ctx may interpolate arbitrary request content.
             detail["validation"] = {
                 "errors": [
-                    {"path": list(error["loc"]), "code": error["type"], **_type_mismatch(error)}
-                    for error in current.errors(include_url=False)
+                    {
+                        "path": _validation_path(error["loc"]),
+                        "code": error["type"],
+                        **_type_mismatch(error),
+                    }
+                    for error in current.errors(include_url=False)[:16]
                 ],
                 "count": current.error_count(),
             }
@@ -181,13 +220,13 @@ def exception_summary(exc: Exception) -> str:
         parts.append(type(current).__name__)
         if isinstance(current, ValidationError):
             parts.extend(
-                f"{error['type']} at {'.'.join(map(str, error['loc']))}"
+                f"{error['type']} at {'.'.join(map(str, _validation_path(error['loc'])))}"
                 + (
                     f" (expected {types['expected_type']}, got {types['actual_type']})"
                     if (types := _type_mismatch(error))
                     else ""
                 )
-                for error in current.errors(include_url=False)
+                for error in current.errors(include_url=False)[:16]
             )
         current = current.__cause__ or current.__context__
     return "; ".join(parts)
@@ -228,13 +267,10 @@ def policy_block_message(
             )
     metadata = {
         "decision": reply.decision,
-        "safety_rule": reply.safety_rule,
-        "entities": reply.entities,
-        "applied_actions": reply.applied_actions,
-        "report": reply.report.model_dump(),
-        "notices": reply.notices.model_dump(),
-        "analysis": reply.analysis.model_dump(),
-        "visual_findings": reply.visual_findings.model_dump() if reply.visual_findings else None,
+        "safety_rule_matched": bool(reply.safety_rule),
+        "blocked_categories": len(blocked),
+        "analysis": reply.analysis.model_dump(exclude={"policy_version"}),
+        "face_scan": reply.visual_findings.faces.scan_status if reply.visual_findings else None,
     }
     details = safe_diagnostic(metadata, handler, input_data=input_data)
     _logger.error("policy block request_id=%s details=%s", handler.correlation_id, details)
@@ -249,22 +285,3 @@ def policy_block_message(
     ):
         return notice_title("✕ Blocked") + ": " + message
     return message
-
-
-def diagnostic_json(value: object) -> str:
-    """Serialize DEBUG context without redaction or additional payload limits."""
-    return json.dumps(value, ensure_ascii=True, default=str)
-
-
-def validation_details(exc: Exception) -> dict[str, object]:
-    """Keep exact paths and indices alongside validation codes and messages."""
-    if not isinstance(exc, ValidationError):
-        return {"message": str(exc)}
-    details = []
-    for error in exc.errors(include_input=False, include_url=False):
-        path = list(error["loc"])
-        cause = error.get("ctx", {}).get("error")
-        if isinstance(cause, UnsupportedFeatureError):
-            path.append(cause.field)
-        details.append({"path": path, "code": error["type"], "message": error["msg"]})
-    return {"errors": details, "count": exc.error_count()}

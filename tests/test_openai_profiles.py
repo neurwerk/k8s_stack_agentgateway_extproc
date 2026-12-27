@@ -4,7 +4,6 @@ import json
 import logging
 from copy import deepcopy
 from typing import Any
-from unittest.mock import patch
 
 import grpc
 import httpx
@@ -15,7 +14,6 @@ from agentgateway_extproc.config.settings import EngineSettings, Settings
 from agentgateway_extproc.controllers.grpc_servicer import ExtProcServicer
 from agentgateway_extproc.gen import ext_proc_pb2
 from agentgateway_extproc.lib.engine.client import EngineClient
-from agentgateway_extproc.lib.pipeline.diagnostics import diagnostic_json
 from agentgateway_extproc.lib.pipeline.guard import GUARD_INSTRUCTION
 from agentgateway_extproc.lib.pipeline.mcp_sources import source_marker
 from agentgateway_extproc.lib.pipeline.openai_response import validate_json_response
@@ -761,6 +759,29 @@ async def test_websocket_empty_operation_terminals(admission, reasoning_engine, 
         assert numbers == list(range(len(numbers)))
 
 
+async def test_openai_socket_allows_omitted_parent(admission, reasoning_engine):
+    handler = await notice_handler(admission, reasoning_engine[0], "responses", stream=True)
+    processor = WebSocketResponseProcessor(handler, previous_response_id="parent")
+    for event in stream_events("responses"):
+        if "response" in event:
+            del event["response"]["previous_response_id"]
+        processor.feed(event)
+    assert processor.outcome == "completed"
+
+
+async def test_long_response_id_rejected_on_standard_transports(admission, reasoning_engine):
+    handler = await notice_handler(admission, reasoning_engine[0], "responses", stream=True)
+    created = stream_events("responses")[0]
+    created["response"]["id"] = "a" * 257
+    processor = WebSocketResponseProcessor(handler, previous_response_id=None)
+    with pytest.raises(InvalidReversalError):
+        processor.feed(created)
+    with pytest.raises(ValidationError):
+        await handler.handle(response_body(event_bytes("responses", created), policy=admission))
+    with pytest.raises(ValidationError):
+        validate_json_response("responses", response_payload("responses") | {"id": "a" * 257})
+
+
 async def test_response_parent_only_accepted_for_matching_websocket(admission, reasoning_engine):
     handler = await notice_handler(admission, reasoning_engine[0], "responses", stream=True)
     created = stream_events("responses")[0]
@@ -1177,12 +1198,12 @@ async def test_review_repros_reject_before_transformation(
 @pytest.mark.parametrize("debug", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("error_debug", [False, True])
-async def test_debug_failure_reports_exact_errors_and_full_payloads(
+async def test_debug_failure_reports_categories_without_payloads(
     admission, engine_client, engine_reply, monkeypatch, caplog, debug, stream, error_debug
 ):
     monkeypatch.setenv("EXTPROC_LOG_LEVEL", "DEBUG" if debug else "INFO")
     monkeypatch.setenv("ERROR_LOG_LEVEL", "debug" if error_debug else "info")
-    caplog.set_level(logging.DEBUG, logger="agentgateway_extproc.controllers.grpc_servicer")
+    caplog.set_level(logging.DEBUG, logger="agentgateway_extproc")
     secrets = {
         "api_key": "synthetic-api-secret",
         "cookie": "synthetic-cookie-secret",
@@ -1198,7 +1219,7 @@ async def test_debug_failure_reports_exact_errors_and_full_payloads(
     }
     payload = response_payload("responses", "ordinary response text", tools=True)
     payload["output"][0]["phase"] = "invalid"
-    payload["output"][0]["content"][0]["unqualified"] = "ordinary extra text"
+    payload["output"][0]["content"][0]["unqualified-sentinel"] = "ordinary extra text"
     payload["output"][1]["arguments"] = json.dumps(
         {
             "ordinary": "ordinary nested argument",
@@ -1238,10 +1259,6 @@ async def test_debug_failure_reports_exact_errors_and_full_payloads(
     engine_reply["request"]["messages"][0]["content"] = request_payload["input"].replace(
         "Jane Doe", REVERSIBLE_TOKEN
     )
-    request_headers = headers(
-        **{":path": f"/bindings/{admission['request_context']['binding_id']}/v1/responses"}
-    )
-    del request_headers["authorization"]  # The request fixture strips platform credentials.
     messages[1] = body_request(json.dumps(request_payload).encode(), policy=admission)
     messages.append(
         response_headers("text/event-stream" if stream else "application/json", policy=admission)
@@ -1259,21 +1276,17 @@ async def test_debug_failure_reports_exact_errors_and_full_payloads(
         )
     )
     replies, context = [], FakeAioContext()
-    with patch(
-        "agentgateway_extproc.lib.pipeline.request.diagnostic_json", wraps=diagnostic_json
-    ) as capture:
-        if stream:
-            with pytest.raises(StreamAbortedError):
-                await collect(engine_client, messages, replies, context)
-            assert context.code == grpc.StatusCode.INTERNAL
-            assert context.details.startswith("response processing failed closed; request_id=")
-            for internal in ("traceback", '"file"', '"line"', '"function"', ".py"):
-                assert internal not in context.details
-            assert not any(reply.HasField("immediate_response") for reply in replies)
-        else:
+    if stream:
+        with pytest.raises(StreamAbortedError):
             await collect(engine_client, messages, replies, context)
-            assert replies[-1].immediate_response.status.code == 503
-        assert capture.called is debug
+        assert context.code == grpc.StatusCode.INTERNAL
+        assert context.details.startswith("response processing failed closed; request_id=")
+        for internal in ("traceback", '"file"', '"line"', '"function"', ".py"):
+            assert internal not in context.details
+        assert not any(reply.HasField("immediate_response") for reply in replies)
+    else:
+        await collect(engine_client, messages, replies, context)
+        assert replies[-1].immediate_response.status.code == 503
     forbidden = [
         *secrets.values(),
         "credential-sentinel",
@@ -1288,47 +1301,24 @@ async def test_debug_failure_reports_exact_errors_and_full_payloads(
         "partial-credential-sentinel",
         "signed-chat-content",
         "signed-chat-signature",
+        "unqualified-sentinel",
+        "ordinary response text",
+        "ordinary nested argument",
+        "ordinary encoded argument",
+        "ordinary signed-carrier sibling",
+        "earlier-event-not-retained",
+        "Jane Doe",
+        "request-trailing-sentinel",
+        "response-trailing-sentinel",
     ]
-    client_replies = (
-        str([reply for reply in replies if reply.WhichOneof("response") != "request_body"])
-        + context.details
+    # A previously delivered successful SSE event is application data, not a diagnostic.
+    errors = context.details + "".join(
+        reply.immediate_response.body for reply in replies if reply.HasField("immediate_response")
     )
-    assert all(value not in client_replies for value in forbidden)
-    assert "response-trailing-sentinel" not in client_replies
-    assert "request-trailing-sentinel" not in client_replies
-    records = [
-        record for record in caplog.records if record.msg.startswith("ext_proc failure diagnostics")
-    ]
-    assert len(records) == int(debug)
-    if not debug:
-        assert all(value not in caplog.text for value in forbidden)
-        assert "ordinary response text" not in caplog.text and "Jane Doe" not in caplog.text
-        assert "response-trailing-sentinel" not in caplog.text
-        assert "request-trailing-sentinel" not in caplog.text
-        return
-    details = json.loads(records[0].args[2])
-    assert json.loads(records[0].args[3]) == {
-        "headers": request_headers,
-        "body": request_payload,
-    }
-    assert details["response"] == (
-        {"event": "response.completed", "data": failure} if stream else failure
-    )
-    prefix = ["response.completed", "response"] if stream else []
-    errors = {(tuple(error["path"]), error["code"]) for error in details["validation"]["errors"]}
-    assert ((*prefix, "output", 0, "message", "phase"), "literal_error") in errors
-    assert (
-        (*prefix, "output", 0, "message", "content", 0, "output_text", "unqualified"),
-        "extra_forbidden",
-    ) in errors
-    assert ((*prefix, "tools", 0, "output_schema"), "none_required") in errors
-    assert all(error["message"] for error in details["validation"]["errors"])
-    assert "ordinary response text" in caplog.text and "ordinary nested argument" in caplog.text
-    assert "ordinary encoded argument" in caplog.text
-    assert "ordinary signed-carrier sibling" in caplog.text
-    assert "earlier-event-not-retained" not in caplog.text
-    if stream:
-        assert details["response"]["event"] == "response.completed"
+    assert all(value not in errors + caplog.text for value in forbidden)
+    assert "literal_error" in caplog.text and "extra_forbidden" in caplog.text
+    assert "phase=response_body" in caplog.text
+    assert ("stage=failed" in caplog.text) is debug
 
 
 @pytest.mark.parametrize(

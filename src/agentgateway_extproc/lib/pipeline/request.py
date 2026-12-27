@@ -22,7 +22,6 @@ from agentgateway_extproc.lib.json_limits import JsonBudgetError, strict_json_lo
 from agentgateway_extproc.lib.masking.reversal import placeholder_entity_prefixes
 from agentgateway_extproc.lib.pipeline.copilot_suggestions import is_nes_route, validate_nes_body
 from agentgateway_extproc.lib.pipeline.diagnostics import (
-    diagnostic_json,
     policy_block_message,
     validation_rejection_message,
 )
@@ -133,10 +132,6 @@ async def process_request(
         if is_nes_route(handler.admission.request_context):
             validate_nes_body(payload)
         return await process_copilot_request(handler, payload)
-    if handler.debug_logging:
-        handler.request_diagnostic = diagnostic_json(
-            {"headers": handler.request_headers, "body": payload}
-        )
     policy = handler.destination_policy
     if policy is None:
         raise ValueError("trusted destination policy is unavailable")  # noqa: TRY003

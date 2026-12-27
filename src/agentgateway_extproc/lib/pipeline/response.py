@@ -36,6 +36,7 @@ from agentgateway_extproc.models.types import RESERVED_PLACEHOLDER_PREFIX_RE
 
 if TYPE_CHECKING:
     from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
+    from agentgateway_extproc.models.openai_response import ResponsesSocket
 
 _RESPONSES_ITEM_DONE = {
     "response.output_text.done",
@@ -344,11 +345,7 @@ def _reverse_structured_chat_content(handler: StreamHandler, payload: Any) -> No
 
 def process_json_response(handler: StreamHandler, text: str) -> str:
     """Transform one complete JSON document and insert one valid notice carrier."""
-    if handler.debug_logging:
-        handler.failed_response = text
     payload = strict_json_loads(text)
-    if handler.debug_logging:
-        handler.failed_response = payload
     _validate_profile_response(handler, payload)
     if handler.response_api_kind == "chat":
         _reverse_structured_chat_content(handler, payload)
@@ -376,9 +373,7 @@ def process_json_response(handler: StreamHandler, text: str) -> str:
         container[field] += notice
     if handler.admission is not None and handler.response_api_kind in {"chat", "responses"}:
         handler.reasoning_digests.update(response_receipts(handler.response_api_kind, payload))
-    result = _json_dumps(payload)
-    handler.failed_response = None
-    return result
+    return _json_dumps(payload)
 
 
 def _requests_tool_execution(handler: StreamHandler, payload: dict[str, Any]) -> bool:
@@ -650,14 +645,10 @@ class _ResponseStream:
             if self._profile is not None:
                 self._profile.done(event)
             return []
-        if self._handler.debug_logging:
-            self._handler.failed_response = {"event": event.event, "data": event.data}
         try:
             payload = strict_json_loads(event.data)
         except (ValueError, json.JSONDecodeError):
             raise InvalidReversalError("profile SSE data must be JSON") from None
-        if self._handler.debug_logging:
-            self._handler.failed_response = {"event": event.event, "data": payload}
         if self._profile is not None:
             self._profile.accept(event, payload)
             if self._profile.identity is not None:
@@ -684,7 +675,6 @@ class _ResponseStream:
             else:
                 before_finish.append(frame.render())
         event.replace_data(_json_dumps(payload))
-        self._handler.failed_response = None
         return before_finish
 
     def _transform_payload(self, payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -1195,14 +1185,32 @@ class SseResponseProcessor(_ResponseStream):
         return "".join(output)
 
 
-def _response_usage(value: object) -> dict[str, object] | None:
+def _validate_business_usage(counts: dict[str, int]) -> None:
+    """Check reported totals without inferring missing counters or disjoint cache subsets."""
+    cached = max(counts.get("cached_tokens", 0), counts.get("cache_write_tokens", 0))
+    reasoning = counts.get("reasoning_tokens", 0)
+    inputs = counts.get("input_tokens", cached)
+    outputs = counts.get("output_tokens", reasoning)
+    if cached > inputs or reasoning > outputs:
+        raise InvalidReversalError("Responses token details exceed their parent count")
+    total = counts.get("total_tokens")
+    if total is not None and (
+        total < inputs + outputs
+        or ("input_tokens" in counts and "output_tokens" in counts and total != inputs + outputs)
+    ):
+        raise InvalidReversalError("inconsistent Responses token total")
+
+
+def _response_usage(value: object, *, check_totals: bool) -> dict[str, object] | None:
     """Retain reported token counts only, excluding attribution and provider extensions."""
     if not isinstance(value, dict):
         return None
-    usage: dict[str, object] = {}
-    for name in ("input_tokens", "output_tokens", "total_tokens"):
-        if (count := value.get(name)) is not None:
-            usage[name] = _token_count(count)
+    counts = {
+        name: _token_count(value[name])
+        for name in ("input_tokens", "output_tokens", "total_tokens")
+        if value.get(name) is not None
+    }
+    usage: dict[str, object] = dict(counts)
     for name, keys in (
         ("input_tokens_details", ("cached_tokens", "cache_write_tokens")),
         ("output_tokens_details", ("reasoning_tokens",)),
@@ -1215,6 +1223,9 @@ def _response_usage(value: object) -> dict[str, object] | None:
         counters = {key: _token_count(details[key]) for key in keys if details.get(key) is not None}
         if counters:
             usage[name] = counters
+            counts.update(counters)
+    if check_totals:
+        _validate_business_usage(counts)
     return usage or None
 
 
@@ -1222,6 +1233,49 @@ def _token_count(value: object) -> int:
     if type(value) is not int or value < 0:
         raise InvalidReversalError("invalid Responses token count")
     return value
+
+
+def _socket_profile(handler: StreamHandler) -> ResponsesSocket:
+    admission = handler.admission
+    if not admission or admission.request_context.protocol_profile != "github-copilot-responses-v1":
+        return "standard"
+    context = handler.request_context
+    if (
+        context is not None
+        and context.destination_id == COPILOT_SUBSCRIPTION
+        and context.upstream_authority == "api.business.githubcopilot.com"
+    ):
+        return "copilot_business"
+    return "copilot"
+
+
+def _discard_business_metadata(payload: dict[str, object]) -> None:
+    """Remove private socket metadata before validation, buffering or restoration."""
+    for key in ("headers", "copilot_usage", "copilot_quota_snapshots"):
+        if key not in payload:
+            continue
+        facts = payload.pop(key)
+        if (
+            not isinstance(facts, dict)
+            or len(facts) > 64
+            or len(_json_dumps(facts).encode()) > 16384
+        ):
+            raise InvalidReversalError("invalid Copilot metadata")
+        if key == "headers":
+            if not all(isinstance(value, str) for value in facts.values()):
+                raise InvalidReversalError("invalid Copilot headers")
+        elif payload.get("type") != "response.completed":
+            # Never mix provider quota or credit snapshots with response.usage.
+            raise InvalidReversalError("unexpected Copilot accounting")
+    if payload.pop("copilot_annotations", {}) != {}:
+        raise InvalidReversalError("unsupported Copilot annotations")
+    response = payload.get("response")
+    if isinstance(response, dict) and (
+        response.pop("input_transformations", None) not in (None, [])
+        or response.pop("image", None)
+        not in (None, {"context_compression": "enabled"}, {"context_compression": "disabled"})
+    ):
+        raise InvalidReversalError("unsupported Copilot response setting")
 
 
 class WebSocketResponseProcessor(_ResponseStream):
@@ -1236,6 +1290,7 @@ class WebSocketResponseProcessor(_ResponseStream):
             "responses", max_tool_calls=handler.max_tool_calls_per_response
         )
         self._previous_response_id = previous_response_id
+        self._socket_profile = _socket_profile(handler)
         self._pending: list[dict[str, Any]] = []
         self.outcome: str | None = None
         self.call_ids: set[str] = set()
@@ -1254,21 +1309,28 @@ class WebSocketResponseProcessor(_ResponseStream):
     def feed(self, payload: dict[str, object]) -> list[dict[str, object]]:
         """Consume one decoded provider event without transport framing."""
         try:
+            business = self._socket_profile == "copilot_business"
+            if business:
+                _discard_business_metadata(payload)
             sanitized = self._validator.accept_websocket(
-                payload, previous_response_id=self._previous_response_id
+                payload,
+                previous_response_id=self._previous_response_id,
+                profile=self._socket_profile,
+                progress=self._handler.progress,
             )
             response = payload.get("response")
-            if isinstance(response, dict):
-                usage = _response_usage(response.get("usage"))
-                if usage is not None:
-                    self.usage = usage
+            usage = _response_usage(
+                response.get("usage") if isinstance(response, dict) else None,
+                check_totals=business and self._validator.terminal,
+            )
+            output: list[dict[str, object]]
             if sanitized is not None:
                 self._pending.clear()
                 # Apply the same sequence offset as for ordinary events.
                 self._finish_response_text(sanitized)
                 self.outcome = str(sanitized["type"]).removeprefix("response.")
-                return [sanitized]
-            if self._validator.terminal:
+                output = [sanitized]
+            elif self._validator.terminal:
                 self._pending.append(payload)
                 self._responses_terminal_type = str(payload["type"])
                 output = self._finish_responses()
@@ -1276,15 +1338,30 @@ class WebSocketResponseProcessor(_ResponseStream):
                 if self.outcome == "completed":
                     self.call_ids = self._validator.call_ids.copy()
                     self._handler.reasoning_digests.update(self._validator.reasoning_digests)
-                return output
-            # Defer function events until all argument snapshots have been validated.
-            if self._validator.call_ids or self._hold_responses(payload):
+            elif self._hold_socket_event(payload):
                 self._pending.append(payload)
-                return []
-            tail = self._restore_event(payload)
+                output = []
+            else:
+                tail = self._restore_event(payload)
+                output = [tail, payload] if tail is not None else [payload]
         except ValueError:
             raise InvalidReversalError("invalid Responses provider event") from None
-        return [tail, payload] if tail is not None else [payload]
+        # Copilot progress snapshots cannot establish usage for an interrupted turn.
+        if usage is not None and (not business or self.terminal):
+            self.usage = usage
+        return output
+
+    def _hold_socket_event(self, payload: dict[str, object]) -> bool:
+        """Keep the ordered suffix until the terminal validates the whole operation."""
+        if self._pending or self._validator.call_ids or self._hold_responses(payload):
+            return True
+        # On disconnect Copilot can treat a finished message as a successful response,
+        # even without response.completed. Text deltas can still stream immediately.
+        if self._socket_profile == "copilot_business":
+            match payload:
+                case {"type": "response.output_item.done", "item": {"type": "message"}}:
+                    return True
+        return False
 
     def _restore_event(self, payload: dict[str, Any]) -> dict[str, Any] | None:
         response = payload.get("response")

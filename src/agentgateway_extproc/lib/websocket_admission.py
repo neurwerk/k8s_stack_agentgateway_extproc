@@ -16,10 +16,12 @@ from urllib.parse import urlsplit
 from aiohttp import ClientError, ClientSession, web
 from pydantic import Field
 
+from agentgateway_extproc.config.client_profiles import ClientProfiles
+from agentgateway_extproc.config.copilot import CLIENT_HEADERS
 from agentgateway_extproc.config.settings import MEBIBYTE, WebSocketSettings
 from agentgateway_extproc.lib.http import create_session
 from agentgateway_extproc.lib.json_limits import strict_json_loads
-from agentgateway_extproc.lib.pipeline.profiles import _COPILOT_CLIENT_HEADERS, model_profile
+from agentgateway_extproc.lib.pipeline.profiles import model_profile
 from agentgateway_extproc.models.admission import (
     AdmissionContext,
     AdmissionEnvelope,
@@ -79,12 +81,15 @@ class _SocketEnvelope(AdmissionEnvelope):
     """Apply the virtual model's credential restriction after resolving aliases."""
 
     allowed_models: frozenset[ModelId] = Field(min_length=1, exclude=True)
+    subscription: bool = Field(exclude=True)
 
     @override
     def resolve_model(self, requested_model: str) -> RequestContext:
         context = super().resolve_model(requested_model)
         if context.destination_id not in self.allowed_models:
             raise GatewayPolicyError("permission_denied")
+        if self.subscription and context.target_credential_mode == "override":
+            return context.model_copy(update={"billing_classification": "subscription"})
         return context
 
 
@@ -95,7 +100,6 @@ class WebSocketConnection:
     envelope: AdmissionEnvelope
     headers: dict[str, str]
     app_id: str | None
-    subscription: bool
     path: str
     expires_at: float
     config_digest: bytes
@@ -153,10 +157,18 @@ def _authorization(request: web.Request, context: AdmissionContext) -> dict[str,
     return {"Authorization": bearer}
 
 
-def _provider_headers(request: web.Request, context: AdmissionContext) -> dict[str, str]:
+def _provider_headers(
+    request: web.Request, context: AdmissionContext, profiles: ClientProfiles | None
+) -> dict[str, str]:
     headers = _authorization(request, context)
     if context.protocol_profile == "github-copilot-responses-v1":
-        for name, pattern in _COPILOT_CLIENT_HEADERS.items():
+        if profiles is not None:
+            headers.update(
+                profiles.negotiation_headers(
+                    request.headers, context.provider_id, context.policy_revision
+                )
+            )
+        for name, pattern in CLIENT_HEADERS.items():
             if name in {"accept", "anthropic-version", "x-request-id"}:
                 continue
             value = request.headers.get(name)
@@ -200,6 +212,7 @@ def _envelope(context: AdmissionContext, binding: _Binding, path: str) -> Admiss
             ),
             "model_bindings": binding.model_bindings,
             "reroute_targets": binding.reroute_targets,
+            "subscription": binding.subscription,
             "allowed_models": frozenset(
                 model for model, modes in binding.credential_sources.items() if source in modes
             ),
@@ -220,10 +233,15 @@ class WebSocketAdmission:
     """Pin each upgrade and refresh bridge-backed grants immediately before dispatch."""
 
     def __init__(
-        self, settings: WebSocketSettings, *, tls: ssl.SSLContext | Literal[True] = True
+        self,
+        settings: WebSocketSettings,
+        *,
+        tls: ssl.SSLContext | Literal[True] = True,
+        profiles: ClientProfiles | None = None,
     ) -> None:
         """Retain the projected path, never a descriptor across ConfigMap swaps."""
         self._file = Path(settings.bindings_file)
+        self._profiles = profiles
         gateway = urlsplit(settings.gateway_url)
         scheme = {"ws": "http", "wss": "https"}[gateway.scheme]
         self._check_url = f"{scheme}://{gateway.netloc}/validate/websocket"
@@ -243,14 +261,24 @@ class WebSocketAdmission:
 
     def _catalog(self) -> tuple[_Catalog, bytes]:
         data = self._snapshot()
-        return _Catalog.model_validate(strict_json_loads(data)), hashlib.sha256(data).digest()
+        try:
+            catalog = _Catalog.model_validate(strict_json_loads(data))
+        except (TypeError, ValueError):
+            raise GatewayPolicyError("permission_denied") from None
+        if self._profiles is not None and catalog.policy_revision != self._profiles.revision:
+            raise GatewayPolicyError("permission_denied")
+        return catalog, hashlib.sha256(data).digest()
+
+    async def check_projection(self) -> None:
+        """Validate the mounted bindings and any selected client rules before listening."""
+        await asyncio.to_thread(self._catalog)
 
     async def accept(self, request: web.Request) -> WebSocketConnection:
         """Validate the handoff before the runner acknowledges the upgrade."""
         try:
             handoff = _handoff(request)
             context = handoff.request_context
-            headers = _provider_headers(request, context)
+            headers = _provider_headers(request, context, self._profiles)
             catalog, digest = await asyncio.to_thread(self._catalog)
             if catalog.policy_revision != context.policy_revision:
                 raise GatewayPolicyError("permission_denied")
@@ -270,7 +298,6 @@ class WebSocketAdmission:
             envelope=envelope,
             headers=headers,
             app_id=handoff.app_id,
-            subscription=binding.subscription,
             path=request.raw_path,
             expires_at=expires_at,
             config_digest=digest,

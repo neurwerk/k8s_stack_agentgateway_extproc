@@ -31,11 +31,9 @@ from agentgateway_extproc.lib.native_admission import (
 )
 from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
 from agentgateway_extproc.lib.pipeline.diagnostics import (
-    diagnostic_json,
     exception_diagnostic,
     exception_summary,
     safe_diagnostic,
-    validation_details,
 )
 from agentgateway_extproc.lib.pipeline.mcp import McpProtocolError, McpUnsupportedFeatureError
 from agentgateway_extproc.lib.pipeline.profiles import is_copilot
@@ -345,6 +343,8 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
                 f". Diagnostics: {detail}; request_id={handler.correlation_id}"
             )
         response.immediate_response.body = json.dumps(parsed, ensure_ascii=True)
+        if handler.capture is not None:
+            handler.capture.add("client", response.immediate_response.body.encode())
         _logger.error(
             "gateway rejection request_id=%s http.status=%d reason=%s",
             handler.correlation_id,
@@ -639,7 +639,7 @@ async def _abort_stream(
 def _record_failure(
     phase: str, exc: Exception, handler: StreamHandler, *, input_data: object = None
 ) -> None:
-    """Keep normal logs concise; DEBUG adds full request and failure context."""
+    """Record fixed categories and transport progress without serializing payloads."""
     reason = _failure_reason(exc)
     errors_total.labels(type="processing").inc()
     if phase in {"response_headers", "response_body", "response_trailers", "response_eof"}:
@@ -654,20 +654,7 @@ def _record_failure(
         type(exc).__name__,
         exception_diagnostic(exc, handler, stack=True, input_data=input_data),
     )
-    if handler.debug_logging and _logger.isEnabledFor(logging.DEBUG):
-        _logger.debug(
-            "ext_proc failure diagnostics request_id=%s phase=%s details=%s request=%s",
-            handler.correlation_id,
-            phase,
-            diagnostic_json(
-                {
-                    "validation": validation_details(exc),
-                    "response": handler.failed_response,
-                    "headers": handler.request_headers,
-                },
-            ),
-            handler.request_diagnostic,
-        )
+    handler.progress("failed", reason)
 
 
 def _failure_reason(exc: Exception) -> str:

@@ -69,6 +69,8 @@ async def test_policy_reason_survives_protocol_envelope(
     engine_client, engine_reply, caplog, level, kind, admission
 ):
     block_reply(engine_reply)
+    engine_reply["notices"]["response"] = ["private engine notice"]
+    engine_reply["analysis"]["policy_version"] = "private engine version"
     caplog.set_level(logging.ERROR)
     policy = (
         mcp_policy()
@@ -114,7 +116,10 @@ async def test_policy_reason_survives_protocol_envelope(
     )
     if kind == "mcp":
         assert payload["id"] == 0 and error["code"] == -32000
-    assert "sensitive_content" in caplog.text and '"source": "current_request"' in caplog.text
+    assert '"safety_rule_matched": true' in caplog.text
+    assert '"source": "current_request"' in caplog.text
+    assert "sensitive_content" not in caplog.text
+    assert "private engine" not in immediate.body + caplog.text
     assert "Jane Doe" not in immediate.body + caplog.text
 
 
@@ -253,7 +258,6 @@ async def test_unknown_exception_cannot_echo_discarded_input(engine_client, capl
 
     async def fail(self, request):
         self.request_body_chunks.clear()
-        self.request_diagnostic = None
         raise RuntimeError(private)
 
     async def requests():
@@ -282,7 +286,7 @@ def test_short_input_does_not_corrupt_diagnostics(engine_client, engine_reply):
         EngineReply.model_validate(engine_reply), handler, input_data=payload
     )
     assert "safety rule sensitive_content" in message
-    assert '"policy_version": "test"' in message
+    assert '"blocked_categories": 1' in message
     assert "[redacted]" not in message
 
     class Payload(BaseModel):

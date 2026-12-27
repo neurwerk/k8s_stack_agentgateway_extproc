@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _TYPES = {
     "string": (str,),
     "boolean": (bool,),
@@ -76,6 +77,7 @@ class Parameter:
     items: Parameter | None = None
     alternatives: tuple[Parameter, ...] = ()
     choices: list[str] | None = None
+    uuid_format: bool = False
     lower: int | float | None = None
     upper: int | float | None = None
 
@@ -86,6 +88,8 @@ class Parameter:
         if not any(type(value) in _TYPES[kind] for kind in self.kinds):
             return False
         if self.choices is not None and value not in self.choices:
+            return False
+        if self.uuid_format and isinstance(value, str) and not _UUID.fullmatch(value):
             return False
         if isinstance(value, dict):
             return self.required <= value.keys() <= self.properties.keys() and all(
@@ -155,6 +159,10 @@ def _parameter(schema: object, depth: int = 0) -> Parameter:  # noqa: C901
                 and len(set(choices)) == len(choices)
             )
             node.choices = choices
+        if kind == "string" and "format" in schema:
+            _require(schema["format"] == "uuid")
+            allowed.add("format")
+            node.uuid_format = True
         if bounds := _BOUNDS.get(kind):
             allowed.update(bounds)
             for key in bounds:
