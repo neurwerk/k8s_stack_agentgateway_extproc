@@ -48,7 +48,8 @@ _CREDENTIAL_VALUE = re.compile(
     r"(?:bearer\s+|basic\s+|gh[pousr]_|github_pat_|sk-[A-Za-z0-9]|eyJ[\w-])"
     r"|(?:set-cookie|cookie)\s*:|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"
     r"|//[^/\s?#@]*@"
-    r"|(?:password|passwd|secret|credential|api[-_]?key|token|assertion|code|verifier|"
+    r"|(?:authorization(?:[-_]neurwerk)?|password|passwd|secret|credential|api[-_]?key|"
+    r"token|assertion|code|verifier|"
     r"tid|sig(?:nature)?|proof|request[-_]?id|recovery[-_ ]?phrase)"
     r"""[\s"'\\]*(?:=|:|%3[dDaA])""",
     re.I,
@@ -233,6 +234,22 @@ def _check_fragments(groups: _Groups) -> None:
             raise ValueError
 
 
+def _frames(decoder: SseDecoder, data: bytes, *, final: bool) -> list[tuple[str, str]]:
+    frames = []
+    for event in decoder.feed(data.decode(), final=final):
+        if not any(name for name, _ in event.lines):
+            continue  # Comment-only keepalive.
+        # Never turn rejected framing into an apparently valid provider event.
+        if (
+            not event.data
+            or any(name not in {"event", "data"} for name, _ in event.lines)
+            or sum(name == "event" for name, _ in event.lines) > 1
+        ):
+            raise ValueError
+        frames.append((event.event, event.data))
+    return frames
+
+
 def _events(parts: list[_Part], transport: str, key: bytes) -> list[dict[str, object]]:
     decoders = {"provider": SseDecoder(), "client": SseDecoder()}
     groups: dict[str, _Groups] = {}
@@ -241,11 +258,7 @@ def _events(parts: list[_Part], transport: str, key: bytes) -> list[dict[str, ob
     last = {stage: sequence for sequence, stage, _ in parts}
     for sequence, stage, data in parts:
         if transport == "sse" and stage in decoders:
-            frames = [
-                (event.event, event.data)
-                for event in decoders[stage].feed(data.decode(), final=sequence == last[stage])
-                if event.data
-            ]
+            frames = _frames(decoders[stage], data, final=sequence == last[stage])
         else:
             frames = [("", data.decode())]
         for index, (name, text) in enumerate(frames):
@@ -370,6 +383,7 @@ class _Session:
         self.tasks: set[asyncio.Task[None]] = set()
         self.collecting: set[Exchange] = set()
         self.issued = 0
+        self.interruptions = 0
         self.replica = -1
         self.lease = 0.0
         self.lease_id = ""
@@ -381,8 +395,10 @@ class _Session:
             and time.time() < self.scope.expires
         )
 
-    def revoke(self) -> None:
+    def revoke(self, *, interrupted: bool = False) -> None:
         if self.lease_id:
+            if interrupted:
+                self.interruptions += 1
             self.lease = 0
             self.lease_id = ""
             for exchange in self.collecting:
@@ -395,32 +411,37 @@ class _Session:
     async def verify(self) -> None:
         """The receiver checks both replica UIDs and both scope fingerprints before 204."""
         while time.time() < self.scope.expires:
+            if not self.live():
+                self.revoke(interrupted=True)
             started = time.monotonic()
             try:
                 async with (
                     asyncio.timeout(2),
                     self.client.head(
                         f"{_ENDPOINT}/sessions/{self.scope.expires}",
-                        headers={"X-Capture-Sequence": str(self.issued)},
+                        headers={
+                            "X-Capture-Sequence": str(self.issued),
+                            "X-Capture-Interruptions": str(self.interruptions),
+                        },
                         allow_redirects=False,
                     ) as reply,
                 ):
                     slot = reply.headers.get("X-Capture-Replica")
                     lease_id = reply.headers.get("X-Capture-Lease", "")
-                    if not self.live() or self.lease_id != lease_id:
-                        self.revoke()
                     if (
                         reply.status == 204
                         and slot in ("0", "1")
                         and re.fullmatch("[a-f0-9]{32}", lease_id)
                     ):
+                        if self.lease_id != lease_id or not self.live():
+                            self.revoke(interrupted=self.lease_id == lease_id)
                         self.replica = int(slot)
                         self.lease_id = lease_id
                         self.lease = started + 3
                     else:
-                        self.revoke()
+                        self.revoke(interrupted=True)
             except (OSError, aiohttp.ClientError, TimeoutError):
-                self.revoke()
+                self.revoke(interrupted=True)
             await asyncio.sleep(1)
         self.revoke()
 

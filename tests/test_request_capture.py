@@ -47,6 +47,56 @@ def admission():
     return metadata_from_request(header_request(headers, policy=policy))
 
 
+@pytest.mark.parametrize(
+    "header", ["Authorization: token ", "Proxy-Authorization: ", "Authorization-Neurwerk="]
+)
+async def test_capture_masks_authorization_without_a_known_prefix(header, admission, capture_sink):
+    session, records = capture_sink("copilot-responses")
+    secret = "0123456789abcdefabcd" * 2
+    data = json.dumps({"input": "example " + header + secret, "model": "safe"}).encode()
+    job = capture_input(session.scope.session, admission, data, complete=True)
+    assert job is not None
+    job.finish(completed=False)
+    await asyncio.gather(*session.tasks)
+    (row,) = records
+    assert row["body"] == {"input": "[masked]", "model": "safe"}
+    assert secret not in json.dumps(row)
+
+
+async def test_capture_drops_both_halves_of_split_authorization(admission, capture_sink):
+    session, records = capture_sink("copilot-responses")
+    job = capture_input(session.scope.session, admission, b"{}", complete=True)
+    assert job is not None
+    first, second = "0123456789abcdefabcd", "fedcba9876543210fedc"
+    for text in ("Authorization: token " + first, second):
+        job.add("provider", b"data: " + json.dumps({"delta": text}).encode() + b"\n\n", sse=True)
+    job.finish(completed=True)
+    await asyncio.gather(*session.tasks)
+    (row,) = records
+    assert row["body_state"] == "gap"
+    assert first not in json.dumps(row) and second not in json.dumps(row)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [b": keepalive\n\n", b"event: private\n", b"data:\n\n", b"event: private\n\n", b"id: x\n"],
+)
+async def test_capture_distinguishes_invalid_sse_framing(extra, admission, capture_sink):
+    session, records = capture_sink("copilot-responses")
+    job = capture_input(session.scope.session, admission, b"{}", complete=True)
+    assert job is not None
+    job.add("provider", extra + b'event: message_stop\ndata: {"type":"message_stop"}\n\n', sse=True)
+    job.finish(completed=False)
+    await asyncio.gather(*session.tasks)
+    (row,) = records
+    if extra.startswith(b":"):
+        (event,) = row["events"]
+        assert event["event"] == "message_stop" and event["data"] == {"type": "message_stop"}
+    else:
+        assert row["body_state"] == "gap" and "events" not in row
+    assert "private" not in str(row) and "keepalive" not in str(row)
+
+
 async def test_two_turn_references_and_withheld_provider_event(admission, capture_sink):
     session, records = capture_sink("copilot-responses")
     first = {"input": "fixture", "safety_identifier": "opaque-user"}
@@ -260,6 +310,41 @@ async def test_unsafe_exchange_is_a_metadata_only_gap(case, capture_sink, admiss
     assert row["body_state"] == ("size-limit" if case == "oversize" else "gap")
     assert not {"body", "events"} & row.keys()
     assert "hidden-sentinel" not in str(row)
+
+
+async def test_short_heartbeat_outages_count_once_and_resume_only_fresh_input(
+    admission, capture_sink, monkeypatch
+):
+    session, records = capture_sink("copilot-responses", exchange=False)
+    session.revoke()
+    attempts = []
+    lease = {"X-Capture-Replica": "0", "X-Capture-Lease": "a" * 32}
+
+    @asynccontextmanager
+    async def heartbeat(url, *, headers, allow_redirects):
+        attempts.append(headers["X-Capture-Interruptions"])
+        if len(attempts) in {2, 3, 6}:
+            raise TimeoutError
+        yield Mock(status=204, headers=lease)
+
+    async def between_heartbeats(delay):
+        if len(attempts) in {2, 3, 6}:
+            issued = session.issued
+            capture_input(session.scope.session, admission, b'{"input":"missed"}', complete=True)
+            assert session.issued == issued and not session.tasks and not session.collecting
+        elif len(attempts) in {1, 4}:
+            capture_input(session.scope.session, admission, b'{"input":"fresh"}', complete=True)
+            await asyncio.gather(*session.tasks)
+        elif len(attempts) == 7:
+            raise asyncio.CancelledError
+
+    session.client.head = heartbeat
+    monkeypatch.setattr(asyncio, "sleep", between_heartbeats)
+    with pytest.raises(asyncio.CancelledError):
+        await session.verify()
+    assert attempts == ["0", "0", "1", "1", "1", "1", "2"]
+    assert [row["sequence"] for row in records] == [1, 2]
+    assert all(row["body"] == {"input": "fresh"} for row in records)
 
 
 async def test_stalled_failed_and_expired_capture_never_blocks_or_replays(admission, capture_sink):
