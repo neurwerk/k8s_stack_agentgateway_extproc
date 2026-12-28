@@ -22,6 +22,7 @@ from agentgateway_extproc.lib.json_limits import strict_json_loads
 from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
 from agentgateway_extproc.lib.pipeline.conversation import ConversationState, ResponseOperation
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
+from agentgateway_extproc.lib.request_capture import capture_input
 from agentgateway_extproc.lib.websocket_admission import WebSocketAdmission
 from agentgateway_extproc.metrics import active_websocket_operations, active_websockets
 from agentgateway_extproc.models.exceptions import GatewayPolicyError
@@ -90,12 +91,10 @@ class WebSocketListener:
         docling: DoclingClient,
         preferences: NoticePreferencesClient,
     ) -> None:
-        """Share processing clients with gRPC, never request diagnostics."""
+        """Share processing clients and content-free progress with gRPC."""
         self.settings = settings.model_copy(
             update={
-                "log_level": "WARNING",
                 "error_log_level": "info",
-                "request_capture_expires": 0,
                 "max_request_bytes": min(MAX_REQUEST_BYTES, settings.max_request_bytes),
             }
         )
@@ -107,7 +106,9 @@ class WebSocketListener:
             if settings.websocket.gateway_url.startswith("wss://")
             else True
         )
-        self.admission = WebSocketAdmission(settings.websocket, tls=tls)
+        self.admission = WebSocketAdmission(
+            settings.websocket, tls=tls, profiles=settings.client_profiles
+        )
         self.pool = create_session(10, tls=tls, limit=settings.websocket.max_connections)
         self.operations = asyncio.Semaphore(settings.websocket.max_concurrent_operations)
         self.ready = False
@@ -119,6 +120,7 @@ class WebSocketListener:
 
     async def start(self) -> None:
         """Expose the listener only after the admission service is initialized."""
+        await self.admission.check_projection()
         await self._runner.setup()
         await web.TCPSite(self._runner, "0.0.0.0", self.settings.websocket.port).start()
         self.ready = True
@@ -203,10 +205,18 @@ class _Session:
         try:
             async with asyncio.timeout(self.settings.websocket.max_lifetime_seconds), self.idle:
                 await self._read_client()
-        except Exception:  # noqa: BLE001 - includes task group failures with sensitive data
+        except Exception as exc:  # noqa: BLE001 - task group failures can include sensitive data
+            if self.handler is not None:
+                cause = exc.exceptions[0] if isinstance(exc, ExceptionGroup) else exc
+                reason = (
+                    cause.code if isinstance(cause, GatewayPolicyError) else type(cause).__name__
+                )
+                self.handler.progress("websocket_interrupted", reason)
             if not self.client.closed:
                 with suppress(TimeoutError, OSError, aiohttp.ClientError):
                     await asyncio.wait_for(self.client.send_json(_ERROR), 1)
+                    if self.handler is not None and self.handler.capture is not None:
+                        self.handler.capture.add("client", json.dumps(_ERROR).encode())
         finally:
             active_websockets.dec()
             self._finish()
@@ -255,9 +265,16 @@ class _Session:
         handler.destination_policy = connection.envelope.destination_policy
         handler.request_headers[":path"] = connection.path
         context = connection.envelope.request_context
+        handler.progress("client_create", "reused" if self.provider is not None else "new")
+        if handler.capture_id:
+            handler.capture = capture_input(
+                handler.capture_id, handler.admission, text.encode(), complete=True, websocket=True
+            )
         handler.notice_preferences = await self.listener.preferences.get(context)
         operation = await self.state.prepare(handler, _decode(text))
         approved = _encode(operation.payload, self.settings.max_transformed_request_bytes)
+        if handler.capture is not None:
+            handler.capture.add("transformed", approved.encode())
         if self.provider is None:
             origin = self.settings.websocket.gateway_url.rstrip("/")
             path = (
@@ -267,6 +284,7 @@ class _Session:
             if context.upstream_authority is not None:
                 path += f"/{context.upstream_authority}"
             # The upgrade itself discloses provider credentials, even without a create.
+            await self.listener.admission.check_key(connection)
             await self.listener.admission.revalidate(connection)
             async with asyncio.timeout(10):
                 self.provider = await self.listener.pool.ws_connect(
@@ -275,13 +293,15 @@ class _Session:
                     max_msg_size=self.settings.max_response_bytes + 1,
                 )
             tasks.create_task(self._read_provider(self.provider))
-        if context.credential_id is not None:
-            await self.listener.admission.check_key(connection)
+        # A key may have been revoked during the handshake or between creates.
+        await self.listener.admission.check_key(connection)
         await self.listener.admission.revalidate(connection)
         self.operation = operation
         self._refresh_idle()
         async with asyncio.timeout(self.settings.websocket.idle_seconds):
+            handler.progress("provider_create", "attempted")
             await self.provider.send_str(approved)
+            handler.progress("provider_create", "written")
 
     async def _read_provider(self, provider: aiohttp.ClientWebSocketResponse) -> None:
         async for message in provider:
@@ -301,14 +321,26 @@ class _Session:
             raise GatewayPolicyError("invalid_request")
         self._refresh_idle()
         handler.response_encoded_bytes += len(data.encode())
+        handler.progress("provider_event")
         if handler.response_encoded_bytes > self.settings.max_response_bytes:
             raise GatewayPolicyError("invalid_request")
-        for event in await operation.feed(_decode(data)):
+        if handler.capture is not None:
+            handler.capture.add("provider", data.encode())
+        events = await operation.feed(_decode(data))
+        if operation.processor.outcome is not None:
+            handler.progress(
+                "provider_terminal", operation.processor.outcome, usage=operation.processor.usage
+            )
+        for event in events:
             remaining = self.settings.max_response_bytes - handler.response_emitted_bytes
             text = _encode(event, remaining)
-            handler.response_emitted_bytes += len(text.encode())
             await self.client.send_str(text)
+            if handler.capture is not None:
+                handler.capture.add("client", text.encode())
+            handler.response_emitted_bytes += len(text.encode())
+            handler.progress("client_event", "written")
         if operation.processor.terminal:
+            handler.response_processed = True
             self._finish()
 
     def _refresh_idle(self) -> None:

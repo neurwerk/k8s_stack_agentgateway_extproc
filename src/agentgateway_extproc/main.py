@@ -21,6 +21,7 @@ from agentgateway_extproc.lib.docling import DoclingClient
 from agentgateway_extproc.lib.engine.client import EngineClient
 from agentgateway_extproc.lib.image_inspection import ImageInspectionClient
 from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
+from agentgateway_extproc.lib.request_capture import capture_session
 
 
 def main() -> None:
@@ -30,14 +31,6 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
         level=settings.log_level,
     )
-    if logging.getLogger("agentgateway_extproc.lib.extraction_diagnostics").isEnabledFor(
-        logging.DEBUG
-    ):
-        logging.getLogger(__name__).warning(
-            "DEBUG logging is enabled: upstream diagnostic errors may contain sensitive "
-            "document data, including filenames and document snippets. "
-            "Disable DEBUG after troubleshooting."
-        )
     try:
         asyncio.run(_run(settings))
     except KeyboardInterrupt:
@@ -47,6 +40,8 @@ def main() -> None:
 async def _run(settings: Settings) -> None:
     """Create clients and serve gRPC plus HTTP endpoints."""
     async with AsyncExitStack() as clients:
+        if settings.request_capture_v2_expires:
+            await clients.enter_async_context(capture_session(settings))
         client = EngineClient(settings.engine)
         clients.push_async_callback(client.close)
         image_inspection = ImageInspectionClient(settings.image_inspection)

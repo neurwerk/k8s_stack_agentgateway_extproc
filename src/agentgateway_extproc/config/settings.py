@@ -10,6 +10,8 @@ from neurwerk_request_segments import CompatibilitySettings
 from pydantic import AliasChoices, BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from agentgateway_extproc.config.client_profiles import ClientProfiles
+
 MEBIBYTE = 1_048_576
 MAX_REQUEST_BYTES = 5 * MEBIBYTE
 MAX_RESPONSE_BYTES = 10 * MEBIBYTE
@@ -191,13 +193,17 @@ class Settings(BaseSettings):
 
     engine: EngineSettings = Field(default_factory=EngineSettings)
     websocket: WebSocketSettings = Field(default_factory=WebSocketSettings)
+    client_profiles: ClientProfiles | None = None
+    client_policy_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     compatibility: CompatibilitySettings = Field(default_factory=CompatibilitySettings)
     docling: DoclingSettings = Field(default_factory=DoclingSettings)
     native: NativeSettings = Field(default_factory=NativeSettings)
     image_inspection: ImageInspectionSettings = Field(default_factory=ImageInspectionSettings)
     notice_preferences: NoticePreferencesSettings = Field(default_factory=NoticePreferencesSettings)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "WARNING"
-    request_capture_expires: int = Field(default=0, ge=0)
+    request_capture_v2_expires: int = Field(default=0, ge=0)
+    request_capture_id: str = ""
+    request_capture_pod: str = ""
     error_log_level: Literal["info", "debug"] = Field(
         default="info", validation_alias=AliasChoices("ERROR_LOG_LEVEL", "error_log_level")
     )
@@ -221,6 +227,14 @@ class Settings(BaseSettings):
     def normalize_error_log_level(cls, value: object) -> object:
         """Accept case-insensitive error verbosity independently of general logging."""
         return value.lower() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def validate_client_policy(self) -> Settings:
+        """A new replica must see the selected client rules before becoming ready."""
+        revision = self.client_profiles.revision if self.client_profiles is not None else None
+        if revision != self.client_policy_revision:
+            raise ValueError("missing or stale client profiles")  # noqa: TRY003
+        return self
 
     @model_validator(mode="after")
     def validate_transport_limits(self) -> Settings:

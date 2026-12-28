@@ -1,5 +1,6 @@
 """Inspection-owned content shapes with bounded, extensible provider metadata."""
 
+import re
 from typing import Annotated, Literal
 
 from neurwerk_request_segments.models import (
@@ -8,9 +9,23 @@ from neurwerk_request_segments.models import (
     ResponseMessagePhase,
 )
 from neurwerk_request_segments.reasoning import ChatReasoning, ResponseReasoning, SummaryText
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, TypeAdapter, ValidationInfo
+
+type ResponsesSocket = Literal["standard", "copilot", "copilot_business"]
+
+
+def _response_id(value: str, info: ValidationInfo) -> str:
+    # Only the response handle, never an item, tool, model or other identifier.
+    if info.context == "copilot_business":
+        if not re.fullmatch(r"[A-Za-z0-9._~+/:;=-]+", value):
+            raise ValueError("invalid Copilot response ID")  # noqa: TRY003
+    elif len(value) > 256:
+        raise ValueError("response ID too long")  # noqa: TRY003
+    return value
+
 
 type Identifier = Annotated[str, Field(min_length=1, max_length=256)]
+type ResponseId = Annotated[str, Field(min_length=1, max_length=1024), AfterValidator(_response_id)]
 type Count = Annotated[int, Field(ge=0)]
 type OutputIndex = Annotated[int, Field(ge=0, le=255)]
 type ChoiceIndex = Annotated[int, Field(ge=0, le=15)]
@@ -229,7 +244,7 @@ class ReflectedFunctionTool(EngineResponseToolDefinition):
 class ResponseEnvelope(MetadataEnvelope):
     """Validate output and reflected content without mirroring provider accounting."""
 
-    id: Identifier
+    id: ResponseId
     object: Literal["response"]
     created_at: Count
     completed_at: Count | None = None
@@ -395,7 +410,7 @@ class MetadataEvent(ResponseEvent):
     """Response-scoped moderation and safety facts, separate from output content."""
 
     type: Literal["response.metadata"]
-    response_id: Identifier
+    response_id: ResponseId
     metadata: ModerationMetadata | SafetyBufferingMetadata
 
 

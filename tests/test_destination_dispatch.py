@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import logging
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -16,6 +17,7 @@ from aiohttp.test_utils import TestServer as ProviderServer
 from aiohttp.test_utils import make_mocked_request
 from pydantic import ValidationError
 
+from agentgateway_extproc.config.client_profiles import ClientProfiles
 from agentgateway_extproc.config.settings import MEBIBYTE, Settings, WebSocketSettings
 from agentgateway_extproc.controllers.grpc_servicer import ExtProcServicer
 from agentgateway_extproc.controllers.websocket import WebSocketListener
@@ -146,6 +148,7 @@ async def test_ws_mode_applies_to_aliases_and_drops_untrusted_headers(ws_upgrade
     assert connection.headers == {"Authorization": "Bearer synthetic"}
     assert connection.app_id == "agentgateway"
     assert connection.envelope.resolve_model("example-chat").resolved_model == "provider-chat"
+    assert connection.envelope.resolve_model("example-chat").billing_classification == "unknown"
     with pytest.raises(GatewayPolicyError):
         connection.envelope.resolve_model("other-alias")
     context = handoff["request_context"]
@@ -155,11 +158,63 @@ async def test_ws_mode_applies_to_aliases_and_drops_untrusted_headers(ws_upgrade
     connection = await admission.accept(request(auth=False))
     assert connection.headers == {}
     assert connection.envelope.resolve_model("other-alias").destination_id == "other"
+    assert connection.envelope.resolve_model("other-alias").billing_classification == "global_api"
     with pytest.raises(GatewayPolicyError):
         connection.envelope.resolve_model("provider-chat")
     context["permissions"].remove("provider:openai:global-use")
     with pytest.raises(GatewayPolicyError):
         await admission.accept(request(auth=False))
+
+
+@pytest.mark.parametrize("failure", ["missing", "malformed", "stale"])
+async def test_ws_listener_rejects_invalid_projection_before_listening(
+    ws_upgrade, client_profiles, engine_client, unused_tcp_port, failure
+):
+    _, _, _, file = ws_upgrade
+    websocket = WebSocketSettings(
+        enabled=True,
+        port=unused_tcp_port,
+        bindings_file=str(file),
+        gateway_url="ws://127.0.0.1:8083",
+    )
+    if failure == "stale":
+        client_profiles["policyRevision"] = "b" * 64
+        settings = Settings(
+            client_profiles=ClientProfiles.model_validate(client_profiles),
+            client_policy_revision="b" * 64,
+            websocket=websocket,
+        )
+    else:
+        settings = Settings(websocket=websocket)
+        if failure == "missing":
+            file.unlink()
+        else:
+            file.write_text("{}")
+    listener = WebSocketListener(
+        settings,
+        engine_client,
+        DoclingClient(settings.docling),
+        NoticePreferencesClient(settings.notice_preferences),
+    )
+    try:
+        with pytest.raises(GatewayPolicyError):
+            await listener.start()
+        assert not listener.ready
+    finally:
+        await listener.close()
+
+
+async def test_ws_generic_upgrade_rejects_mixed_revisions(ws_upgrade, client_profiles):
+    _, handoff, request, file = ws_upgrade
+    admission = WebSocketAdmission(
+        WebSocketSettings(bindings_file=str(file)),
+        profiles=ClientProfiles.model_validate(client_profiles),
+    )
+    await admission.accept(request())
+    handoff["request_context"]["policy_revision"] = "b" * 64
+    file.write_text(json.dumps(json.loads(file.read_text()) | {"policy_revision": "b" * 64}))
+    with pytest.raises(GatewayPolicyError):
+        await admission.accept(request())
 
 
 async def test_ws_rechecks_expiry_and_exact_policy_after_inspection(ws_upgrade):
@@ -210,6 +265,53 @@ def _copilot_origins(handoff, file, host):
     file.write_text(json.dumps(catalog))
 
 
+async def test_ws_copilot_negotiation_requires_one_current_client(ws_upgrade, client_profiles):
+    _, handoff, request, file = ws_upgrade
+    _copilot_origins(handoff, file, "api.business.githubcopilot.com")
+
+    def admission():
+        return WebSocketAdmission(
+            WebSocketSettings(bindings_file=str(file)),
+            profiles=ClientProfiles.model_validate(client_profiles),
+        )
+
+    vs = ("Editor-Version", "VS/Lab/1.2.3")
+    session = ("X-Client-Session-Id", "discard")
+    connection = await admission().accept(request(vs, session))
+    assert connection.headers == {
+        "Authorization": "Bearer synthetic",
+        "editor-version": vs[1],
+    }
+    editor = ("Editor-Version", "unrecognized/1.0")
+    integration = ("Copilot-Integration-Id", "unknown")
+    for hints in ((editor,), (integration,), (editor, integration)):
+        base = await admission().accept(request(*hints))
+        assert base.headers == {"Authorization": "Bearer synthetic"}
+    for extra in (
+        (vs, ("Copilot-Integration-Id", "vscode-chat")),
+        (vs, integration),
+        (editor, ("Copilot-Integration-Id", "vs-chat")),
+        (editor, integration, session),
+        (vs, ("Editor-Plugin-Version", "copilot-chat/1")),
+        (vs, ("vscode-sessionid", "other-client")),
+        (session,),
+        (vs, session, session),
+    ):
+        with pytest.raises(GatewayPolicyError):
+            await admission().accept(request(*extra))
+    client_profiles["policyRevision"] = "b" * 64
+    with pytest.raises(GatewayPolicyError):
+        await admission().accept(request(vs))
+    client_profiles["policyRevision"] = "a" * 64
+    first, second = client_profiles["clients"]
+    first["editorVersionPattern"] = second["editorVersionPattern"]
+    with pytest.raises(GatewayPolicyError):
+        await admission().accept(request(vs, session))
+    first["integrationIds"] = second["integrationIds"]
+    with pytest.raises(ValidationError):
+        admission()
+
+
 async def test_ws_copilot_origin_and_explicit_grants(ws_upgrade):
     admission, handoff, request, file = ws_upgrade
     host = "api.business.githubcopilot.com"
@@ -218,8 +320,13 @@ async def test_ws_copilot_origin_and_explicit_grants(ws_upgrade):
     for invalid in (None, "api.individual.githubcopilot.com", "other.invalid"):
         with patch.dict(context, upstream_authority=invalid), pytest.raises(GatewayPolicyError):
             await admission.accept(request())
-    connection = await admission.accept(request())
-    assert connection.envelope.resolve_model("model-x").resolved_model == "model-x"
+    connection = await admission.accept(
+        request(("Editor-Version", "VS/Lab/1.2.3"), ("X-Client-Session-Id", "discard"))
+    )
+    assert connection.headers == {"Authorization": "Bearer synthetic"}
+    selected = connection.envelope.resolve_model("model-x")
+    assert selected.resolved_model == "model-x"
+    assert selected.billing_classification == "subscription"
     with pytest.raises(GatewayPolicyError) as denied:
         connection.envelope.resolve_model("provider-chat")
     assert denied.value.code == "permission_denied"
@@ -246,6 +353,9 @@ def _ws_gateway(case, handoff, file, events):
     elif case.endswith(".githubcopilot.com"):
         _copilot_origins(handoff, file, case)
         handoff["request_context"]["permissions"].append("model:example-chat:invoke")
+        handoff["request_context"]["principal_id"] = (
+            "different-employee" if case == "api.githubcopilot.com" else "example-subject"
+        )
 
     async def refresh(check):
         context = handoff["request_context"]
@@ -262,7 +372,8 @@ def _ws_gateway(case, handoff, file, events):
         events.append("refresh" if valid else "unexpected")
         if case == "key_redirect":
             return web.Response(status=307, headers={"Location": "/other"})
-        return web.Response(status={"key_denied": 403, "key_unavailable": 503}.get(case, 204))
+        status = {"key_denied": 403, "key_unavailable": 503}.get(case, 204)
+        return web.Response(status=403 if "revoked" in events else status)
 
     async def provider(upgrade):
         context = handoff["request_context"]
@@ -277,12 +388,16 @@ def _ws_gateway(case, handoff, file, events):
             and "x-neurwerk-ws-context" not in upgrade.headers
         )
         events.append("upgrade" if valid else "unexpected")
+        if case == "key_revoked_during_upgrade":
+            events.append("revoked")
         socket = web.WebSocketResponse()
         await socket.prepare(upgrade)
         async for message in socket:
             events.append("message")
             assert message.json()["model"] == "provider-chat"
-            event = '{"type":"error","sequence_number":0,"message":"synthetic"}'
+            if case == "key_reuse_revoked":
+                events.append("revoked")
+            event = '{"type":"error","sequence_number":0,"message":"private-provider-error"}'
             await socket.send_str(event.ljust(1024 + (case == "response_over")))
         return socket
 
@@ -292,43 +407,79 @@ def _ws_gateway(case, handoff, file, events):
     return ProviderServer(app)
 
 
+_TWO_KEY_CREATES = ["refresh", "upgrade", "refresh", "message", "refresh", "message"]
+
+
+async def _check_capture(case, capture, records, handoff):
+    await asyncio.gather(*capture.tasks)
+    if case != "api.business.githubcopilot.com":
+        assert not records and not capture.issued
+        return
+    assert sorted(row["sequence"] for row in records) == [1, 2]
+    for row in records:
+        assert row["transport"] == "websocket" and row["body"]["input"] == "Jane Doe"
+        assert [event["stage"] for event in row["events"]] == ["transformed", "provider", "client"]
+        transformed, upstream, downstream = [event["data"] for event in row["events"]]
+        assert "Jane Doe" not in str(transformed)
+        assert upstream["message"] == "private-provider-error"
+        assert "private-provider-error" not in str(downstream)
+        assert handoff["key_proof"] not in str(row) and "synthetic-key" not in str(row)
+
+
 @pytest.mark.parametrize(
-    "case",
+    ("case", "expected_events"),
     [
-        "changed",
-        "exact",
-        "request_over",
-        "upload_over",
-        "response_over",
-        "key_allowed",
-        "key_denied",
-        "key_unavailable",
-        "key_redirect",
-        "api.githubcopilot.com",
-        "api.business.githubcopilot.com",
+        ("changed", []),
+        ("exact", ["upgrade", "message"]),
+        ("request_over", []),
+        ("upload_over", []),
+        ("response_over", ["upgrade", "message"]),
+        ("key_allowed", _TWO_KEY_CREATES),
+        ("key_denied", ["refresh"]),
+        ("key_unavailable", ["refresh"]),
+        ("key_redirect", ["refresh"]),
+        ("key_revoked_after_scan", ["revoked", "refresh"]),
+        ("key_revoked_during_upgrade", ["refresh", "upgrade", "revoked", "refresh"]),
+        ("key_reuse_revoked", ["refresh", "upgrade", "refresh", "message", "revoked", "refresh"]),
+        ("api.githubcopilot.com", _TWO_KEY_CREATES),
+        ("api.business.githubcopilot.com", _TWO_KEY_CREATES),
     ],
 )
 async def test_ws_listener_dispatch_boundary(
-    ws_upgrade, engine_client, unused_tcp_port, monkeypatch, caplog, case
+    ws_upgrade,
+    engine_client,
+    unused_tcp_port,
+    monkeypatch,
+    caplog,
+    case,
+    expected_events,
+    capture_sink,
 ):
     _, handoff, request, file = ws_upgrade
+    caplog.set_level(logging.DEBUG, logger="agentgateway_extproc")
     events = []
     prepare = ConversationState.prepare
 
     async def change_after_scan(state, handler, payload):
         operation = await prepare(state, handler, payload)
-        file.write_text(file.read_text() + "\n")
+        if case == "changed":
+            file.write_text(file.read_text() + "\n")
+        else:
+            events.append("revoked")
         return operation
 
-    if case == "changed":
+    if case in {"changed", "key_revoked_after_scan"}:
         monkeypatch.setattr(ConversationState, "prepare", change_after_scan)
 
     server = _ws_gateway(case, handoff, file, events)
     copilot = case.endswith(".githubcopilot.com")
-    key_allowed = copilot or case == "key_allowed"
+    capture, records = capture_sink("copilot")
+    key_allowed = copilot or case in {"key_allowed", "key_reuse_revoked"}
     await server.start_server(max_field_size=17 * 1024)
     async with server, ClientSession() as client, asyncio.timeout(10):
         settings = Settings(
+            log_level="DEBUG",
+            request_capture_id=capture.scope.session if copilot else "",
             max_request_bytes=64 * MEBIBYTE if case in {"exact", "upload_over"} else 1024,
             grpc_max_receive_message_bytes=65 * MEBIBYTE,
             max_response_bytes=1024,
@@ -381,17 +532,32 @@ async def test_ws_listener_dispatch_boundary(
                     assert (await socket.receive_json())["error"]["code"] == expected
                     if key_allowed:
                         await socket.send_str(create)
+                        expected = "operation_rejected" if case == "key_reuse_revoked" else expected
                         assert (await socket.receive_json())["error"]["code"] == expected
         finally:
             await listener.close()
     if case == "changed":
         assert file.read_text().endswith("\n")
-    if "key_proof" in handoff:
-        assert events == ["upgrade"] + (["refresh", "message"] * 2 if key_allowed else ["refresh"])
-    elif case in {"exact", "response_over"}:
-        assert events == ["upgrade", "message"]
-    else:
-        assert not events
+    assert events == expected_events
+    await _check_capture(case, capture, records, handoff)
+    if expected_events == _TWO_KEY_CREATES:
+        assert "stage=client_create outcome=reused" in caplog.text
+        assert caplog.text.count("stage=provider_create outcome=written") == 2
+        terminals = [msg for msg in caplog.messages if "stage=provider_terminal" in msg]
+        assert len(terminals) == 2
+        assert all("outcome=error" in msg and "input_tokens=unknown" in msg for msg in terminals)
+        assert caplog.text.count("stage=client_event outcome=written") == 2
+        assert all(
+            value not in caplog.text
+            for value in (
+                "Jane Doe",
+                "private-provider-error",
+                headers["Authorization"],
+                handoff["key_proof"],
+                handoff["request_context"]["principal_id"],
+                "synthetic-key",
+            )
+        )
 
 
 @pytest.mark.parametrize(

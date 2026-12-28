@@ -15,7 +15,6 @@ from agentgateway_extproc.controllers.grpc_servicer import ExtProcServicer
 from agentgateway_extproc.lib.docling import DoclingClient
 from agentgateway_extproc.lib.documents import DocumentError, Upload, project_document
 from agentgateway_extproc.lib.extraction_diagnostics import log_native_errors
-from agentgateway_extproc.main import main
 
 from .conftest import MODEL_POLICY, body_request, header_request, mock_http_session
 
@@ -121,18 +120,15 @@ async def test_failed_result_is_rejected_with_correlated_safe_diagnostics(
     assert all(value not in response.body for value in (*sentinels, "private-credential"))
     assert all(
         value not in caplog.text
-        for value in (*sentinels[:2], "private-credential", "private-extra-document")
+        for value in (*sentinels, "private-credential", "private-extra-document", "native-job")
     )
     if level == logging.DEBUG:
-        assert sentinels[2] in caplog.text
-        assert '"component_type": "pipeline"' in caplog.text
+        assert '"category": "inference_failure"' in caplog.text
         assert '"page_no": 1' in caplog.text
-    else:
-        assert sentinels[2] not in caplog.text
     assert "9876" not in error["message"]
 
 
-def test_native_debug_errors_are_bounded_and_escape_control_characters(caplog):
+def test_native_debug_errors_omit_free_text_and_unknown_categories(caplog):
     caplog.set_level(logging.DEBUG, logger="agentgateway_extproc.lib.extraction_diagnostics")
     error = {
         "error_message": "unknown\n\r\x1b\u2028" + "x" * 3000 + "omitted-tail",
@@ -147,36 +143,12 @@ def test_native_debug_errors_are_bounded_and_escape_control_characters(caplog):
     assert len(caplog.records) == 1
     message = caplog.records[0].getMessage()
     entries = json.loads(message.split(" errors=", 1)[1])
-    assert len(entries) == 6
-    assert entries[0]["error_message"].startswith("unknown\n\r\x1b\u2028")
-    assert len(entries[0]["error_message"]) < 2100
-    assert len(entries[0]["component_type"]) < 160
-    assert entries[0]["category"] == "new_category"
-    assert "page_no" not in entries[0]
-    assert "module_name" not in entries[0]
-    assert not any(
-        value in message for value in ("omitted-", "private-task-id", "\n", "\r", "\x1b", "\u2028")
-    )
-    assert len(message) < 120000
+    assert entries == []
+    assert "error_count=13" in message and "task_id_hash=" in message
+    assert "private-task-id" not in message and "unknown" not in message
 
 
-@pytest.mark.parametrize("level", [logging.INFO, logging.DEBUG])
-def test_debug_startup_warns_about_sensitive_native_errors(caplog, level):
-    caplog.set_level(level, logger="agentgateway_extproc.lib.extraction_diagnostics")
-    with (
-        patch("agentgateway_extproc.main.get_settings", return_value=Settings()),
-        patch("agentgateway_extproc.main._run", new_callable=AsyncMock),
-    ):
-        main()
-    if level == logging.DEBUG:
-        assert "upstream diagnostic errors may contain sensitive document data" in caplog.text
-        assert "Disable DEBUG after troubleshooting" in caplog.text
-        assert caplog.records[0].levelno == logging.WARNING
-    else:
-        assert "upstream diagnostic errors" not in caplog.text
-
-
-async def test_failed_task_logs_native_message_only_at_debug(caplog):
+async def test_failed_task_omits_native_message_even_at_debug(caplog):
     caplog.set_level(logging.DEBUG, logger="agentgateway_extproc.lib.extraction_diagnostics")
     client = DoclingClient(DoclingSettings())
     with (
@@ -195,7 +167,7 @@ async def test_failed_task_logs_native_message_only_at_debug(caplog):
     ):
         await client._convert_one(Upload("private-file.txt", "txt", b""), threading.Event())
     assert caught.value.diagnostic == "task_unsuccessful"
-    assert "unknown task diagnostic" in caplog.text
+    assert "unknown task diagnostic" not in caplog.text and "error_count=1" in caplog.text
     assert "unknown task diagnostic" not in caught.value.message
     assert "private-" not in caplog.text
     await client.close()

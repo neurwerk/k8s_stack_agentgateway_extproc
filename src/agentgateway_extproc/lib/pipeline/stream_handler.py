@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import codecs
+import logging
+import time
 import zlib
 from typing import TYPE_CHECKING, Literal, Protocol
 from uuid import uuid4
@@ -34,7 +36,7 @@ from agentgateway_extproc.lib.pipeline.provider_errors import (
 from agentgateway_extproc.lib.pipeline.reasoning import reasoning_scope
 from agentgateway_extproc.lib.pipeline.request import immediate_response, process_request
 from agentgateway_extproc.lib.pipeline.response import process_response_chunk
-from agentgateway_extproc.lib.request_capture import capture_input
+from agentgateway_extproc.lib.request_capture import Exchange, capture_input
 from agentgateway_extproc.metrics import dispatcher_total, response_transport_total
 from agentgateway_extproc.models.admission import (
     AdmissionEnvelope,
@@ -110,10 +112,12 @@ class StreamHandler:
         """Initialize state for one HTTP request/response stream."""
         limits = settings or Settings()
         self.debug_logging = limits.log_level == "DEBUG"
-        self.capture_expires = limits.request_capture_expires
+        self._started = time.monotonic()
+        self._sequence = 0
+        self.capture_id = limits.request_capture_id
+        self.capture: Exchange | None = None
         self.debug_errors = limits.error_log_level == "debug"
-        self.request_diagnostic: str | None = None
-        self.failed_response: object = None
+        self.client_profiles = limits.client_profiles
         self._initial_correlation_id = correlation_id
         self.correlation_id = correlation_id or uuid4().hex
         self.compatibility = limits.compatibility
@@ -187,8 +191,9 @@ class StreamHandler:
 
     def clear_sensitive_state(self) -> None:
         """Discard request-scoped plaintext reversal material."""
-        self.request_diagnostic = None
-        self.failed_response = None
+        if self.capture is not None:
+            self.capture.finish(completed=self.response_processed)
+            self.capture = None
         self.reversal_map.clear()
         self.reversal_entity_prefixes = ()
         self.request_headers.clear()
@@ -231,12 +236,39 @@ class StreamHandler:
             dispatcher_total.labels(outcome=outcome).inc()
             self._dispatch_outcomes.add(outcome)
 
+    def progress(
+        self, stage: str, outcome: str = "received", *, usage: dict[str, object] | None = None
+    ) -> None:
+        """Log internal stage names, sequence and counts, never wire values."""
+        if self.debug_logging:
+            self._sequence += 1
+            counters = ""
+            if stage == "provider_terminal":
+                counts = usage or {}
+                counters = "".join(
+                    f" {key}={counts[key] if type(counts.get(key)) is int else 'unknown'}"
+                    for key in ("input_tokens", "output_tokens", "total_tokens")
+                )
+            logging.getLogger(__name__).debug(
+                "inspection request_id=%s seq=%d elapsed_ms=%d stage=%s outcome=%s "
+                "provider_bytes=%d emitted_bytes=%d%s",
+                self.correlation_id,
+                self._sequence,
+                (time.monotonic() - self._started) * 1000,
+                stage,
+                outcome,
+                self.response_encoded_bytes,
+                self.response_emitted_bytes,
+                counters,
+            )
+
     async def handle(
         self, request: ext_proc_pb2.ProcessingRequest
     ) -> ext_proc_pb2.ProcessingResponse | None:
         """Dispatch one Envoy processing message."""
         self.validate_destination_policy(request)
         kind = request.WhichOneof("request")
+        self.progress(kind or "unknown")
         if kind == "request_headers":
             return await self._request_headers(request)
         if kind == "request_body":
@@ -244,9 +276,7 @@ class StreamHandler:
         if kind == "response_headers":
             return self._response_headers(request)
         if kind == "response_body":
-            response = self._response_body(request)
-            await self._record_reasoning()
-            return response
+            return await self._response_body(request)
         if kind == "request_trailers":
             if not self.request_processed:
                 self.request_processed = True
@@ -289,7 +319,6 @@ class StreamHandler:
         self._destination_metadata = metadata
         self.admission = metadata
         if is_copilot(metadata):
-            self.debug_logging = False
             self.debug_errors = False
         self.destination_policy = metadata.destination_policy
         self.correlation_id = metadata.request_context.request_id
@@ -314,7 +343,7 @@ class StreamHandler:
         header_items = request.request_headers.headers.headers
         if self.admission is None:
             raise TrustedMetadataError
-        headers, removed = profile_request_headers(request, self.admission)
+        headers, removed = profile_request_headers(request, self.admission, self.client_profiles)
         self.request_headers = headers
         self.request_started = True
         policy = self.destination_policy
@@ -389,9 +418,9 @@ class StreamHandler:
             return immediate_response(400, '{"error":"request headers required"}')
         if self.request_processed:
             return immediate_response(400, '{"error":"unexpected request body"}')
-        if self.capture_expires:
-            capture_input(
-                self.capture_expires,
+        if self.capture_id:
+            self.capture = capture_input(
+                self.capture_id,
                 self.admission,
                 request.request_body.body,
                 complete=request.request_body.end_of_stream
@@ -422,6 +451,10 @@ class StreamHandler:
         self.request_body_chunks.append(request.request_body.body)
         self.request_processed = True
         response = await process_request(self, self.client)
+        if self.capture is not None and response.HasField("request_body"):
+            mutation = response.request_body.response.body_mutation
+            outgoing = mutation.body if mutation.HasField("body") else request.request_body.body
+            self.capture.add("transformed", outgoing)
         if self.request_context is not None and response.HasField("request_body"):
             self.request_context = self.request_context.model_copy(
                 update={
@@ -679,7 +712,7 @@ class StreamHandler:
         self.pending_response_headers = None
         return response
 
-    def _response_body(
+    async def _response_body(
         self, request: ext_proc_pb2.ProcessingRequest
     ) -> ext_proc_pb2.ProcessingResponse | None:
         """Decode gzip as needed and process arbitrary response chunks."""
@@ -696,7 +729,7 @@ class StreamHandler:
                 raise McpProtocolError("MCP empty response status cannot contain a body")
             if not request.response_body.end_of_stream:
                 return None
-        return self._process_response_bytes(
+        return await self._process_response_bytes(
             request.response_body.body, request.response_body.end_of_stream
         )
 
@@ -704,12 +737,11 @@ class StreamHandler:
         """Flush a full-duplex body before acknowledging response trailers."""
         if not self.response_started or self.response_processed:
             return None
-        response = self._process_response_bytes(b"", True)
-        await self._record_reasoning()
-        return response
+        return await self._process_response_bytes(b"", True)
 
-    async def _record_reasoning(self) -> None:
-        if self.response_processed and self.reasoning_digests and self.request_context is not None:
+    async def record_reasoning(self) -> None:
+        """Store validated terminal receipts before releasing the final output."""
+        if self.reasoning_digests and self.request_context is not None:
             await self.client.reasoning_receipts(
                 reasoning_scope(self.request_context),
                 sorted(self.reasoning_digests),
@@ -721,7 +753,7 @@ class StreamHandler:
             )
             self.reasoning_digests.clear()
 
-    def _process_response_bytes(
+    async def _process_response_bytes(
         self, chunk: bytes, end: bool
     ) -> ext_proc_pb2.ProcessingResponse | None:
         """Apply bounded decoding and buffer only formats requiring whole-body mutation."""
@@ -748,28 +780,40 @@ class StreamHandler:
             decoded = self.response_decoder.decode(chunk, final=end)
         except UnicodeDecodeError as exc:
             raise ValueError("invalid response encoding") from exc
+        if self.capture is not None:
+            self.capture.add("provider", decoded.encode(), sse=self.response_format == "sse")
         response = process_response_chunk(self, decoded, end)
         self._restore_encoded_mcp_response(response, preserve=preserve_encoded, end=end)
         emitted = response.response_body.response.body_mutation.streamed_response.body
+        await self._record_emitted(emitted, end=end)
+        return response
+
+    async def _record_emitted(self, emitted: bytes, *, end: bool) -> None:
         self.response_emitted_bytes += len(emitted)
         if self.response_emitted_bytes > self.max_response_bytes:
             raise self._response_limit(
                 self.response_emitted_bytes, exact=end, reason="transformed_bytes"
             )
         if end:
+            await self.record_reasoning()
             self.response_processed = True
-        return response
+        if self.capture is not None:
+            self.capture.add("client", emitted)
 
     def _provider_error_chunk(
         self, body: bytearray, chunk: bytes, end: bool
     ) -> ext_proc_pb2.ProcessingResponse | None:
         if len(body) + len(chunk) > min(MAX_PROVIDER_ERROR_BYTES, self.max_response_bytes):
             body.clear()
+            if self.capture is not None:
+                self.capture.discard()
             end = True
         else:
             body.extend(chunk)
         if not end:
             return None
+        if self.capture is not None:
+            self.capture.add("provider", bytes(body))
         response = provider_error_response(self.response_status, bytes(body))
         body.clear()
         self.provider_error_body = None

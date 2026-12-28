@@ -53,6 +53,9 @@ from agentgateway_extproc.models.openai_response import (
 
 if TYPE_CHECKING:
     from _hashlib import HASH
+    from collections.abc import Callable
+
+    from agentgateway_extproc.models.openai_response import ResponsesSocket
 
 
 def _unique(values: list[int] | list[str]) -> None:
@@ -60,8 +63,10 @@ def _unique(values: list[int] | list[str]) -> None:
         raise InvalidReversalError("duplicate response coordinate")
 
 
-def _public_error(code: str | None) -> dict[str, str]:
-    if code == "previous_response_not_found":
+def _public_error(code: str | None, profile: ResponsesSocket) -> dict[str, str]:
+    # Business clients replay this code as a new user request. The provider
+    # already received the operation, so do not invite another dispatch.
+    if code == "previous_response_not_found" and profile != "copilot_business":
         return {
             "type": "invalid_request_error",
             "code": "previous_response_not_found",
@@ -312,7 +317,12 @@ class OpenAIStreamValidator:
             self._responses(event.event, payload)
 
     def accept_websocket(
-        self, payload: dict[str, object], *, previous_response_id: str | None
+        self,
+        payload: dict[str, object],
+        *,
+        previous_response_id: str | None,
+        profile: ResponsesSocket,
+        progress: Callable[[str, str], None],
     ) -> dict[str, object] | None:
         """Validate one native event, replacing failures with content-free envelopes."""
         if self.terminal:
@@ -329,22 +339,36 @@ class OpenAIStreamValidator:
             if sequence is not None:
                 self._advance(sequence)
             self.terminal = True
-            return {"type": "error", "error": _public_error(code)}
+            return {"type": "error", "error": _public_error(code, profile)}
 
-        # Keep the shared HTTP schema closed to all non-null continuation IDs.
+        # Check lineage before restoring text or committing a child. A failed
+        # operation can report a missing parent without echoing it.
         response = payload.get("response")
-        if isinstance(response, dict) and "previous_response_id" in response:
-            if response["previous_response_id"] != previous_response_id:
+        require_parent = profile != "standard" and previous_response_id is not None
+        if isinstance(response, dict) and (
+            "previous_response_id" in response
+            or (require_parent and payload.get("type") != "response.failed")
+        ):
+            if response.get("previous_response_id") != previous_response_id:
+                progress("parent", "mismatch" if "previous_response_id" in response else "missing")
                 raise InvalidReversalError("Responses parent identity changed")
+            progress("parent", "matched" if previous_response_id is not None else "root")
+            # Keep the shared HTTP schema closed to non-null continuation IDs.
             payload = {**payload, "response": {**response, "previous_response_id": None}}
+        elif isinstance(response, dict):
+            progress("parent", "omitted")
         if payload.get("type") == "response.failed":
-            return self._without_output(FailedEvent.model_validate(payload))
+            failed = FailedEvent.model_validate(payload, context=profile)
+            return self._without_output(failed, profile)
         if payload.get("type") == "response.incomplete" and self.call_ids:
-            return self._without_output(LifecycleEvent.model_validate(payload))
-        self._responses("message", payload, websocket=True)
+            incomplete = LifecycleEvent.model_validate(payload, context=profile)
+            return self._without_output(incomplete, profile)
+        self._responses("message", payload, socket=profile)
         return None
 
-    def _without_output(self, event: FailedEvent | LifecycleEvent) -> dict[str, object]:
+    def _without_output(
+        self, event: FailedEvent | LifecycleEvent, profile: ResponsesSocket
+    ) -> dict[str, object]:
         """Discard failed output and truncated calls that can end mid-JSON."""
         self._advance(event.sequence_number)
         response = event.response
@@ -359,7 +383,7 @@ class OpenAIStreamValidator:
             "output": [],
         }
         if isinstance(event, FailedEvent):
-            safe["error"] = _public_error(event.response.error.code)
+            safe["error"] = _public_error(event.response.error.code, profile)
         elif response.status == "incomplete" and response.incomplete_details is not None:
             safe["incomplete_details"] = response.incomplete_details.model_dump()
         else:
@@ -460,8 +484,10 @@ class OpenAIStreamValidator:
             raise InvalidReversalError("invalid Responses event sequence")
         self.sequence = sequence
 
-    def _responses(self, event_name: str, payload: object, *, websocket: bool = False) -> None:
-        parsed = RESPONSES_EVENT.validate_python(payload)
+    def _responses(
+        self, event_name: str, payload: object, *, socket: ResponsesSocket | None = None
+    ) -> None:
+        parsed = RESPONSES_EVENT.validate_python(payload, context=socket)
         if event_name not in {"message", parsed.type}:
             raise InvalidReversalError("invalid Responses event sequence")
         self._advance(parsed.sequence_number)
@@ -470,7 +496,7 @@ class OpenAIStreamValidator:
         elif self.identity is None:
             raise InvalidReversalError("Responses stream has no start")
         elif isinstance(parsed, ItemEvent):
-            self._item(parsed, websocket=websocket)
+            self._item(parsed, websocket=socket is not None)
         elif isinstance(parsed, ArgumentsDeltaEvent | ArgumentsDoneEvent):
             state = self._get_item(parsed)
             if not isinstance(state.initial, OutputFunction):
@@ -480,7 +506,7 @@ class OpenAIStreamValidator:
             else:
                 # WS withholds calls until completion. Validate their JSON on
                 # output_item.done, once we know whether generation was truncated.
-                state.arguments.finish(parsed.arguments, validate=not websocket)
+                state.arguments.finish(parsed.arguments, validate=socket is None)
         elif isinstance(
             parsed,
             SummaryPartEvent

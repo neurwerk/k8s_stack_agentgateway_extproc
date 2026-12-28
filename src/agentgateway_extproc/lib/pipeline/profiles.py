@@ -8,6 +8,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal, cast
 
+from agentgateway_extproc.config.client_profiles import NEGOTIATION_HEADERS, ClientProfiles
+from agentgateway_extproc.config.copilot import CLIENT_HEADERS
 from agentgateway_extproc.gen import ext_proc_pb2, shared_envoy_pb2
 from agentgateway_extproc.lib.pipeline.copilot_suggestions import NES_MODEL, SUGGESTION_HOSTS
 from agentgateway_extproc.models.admission import AdmissionEnvelope
@@ -135,7 +137,9 @@ def header_value(header: shared_envoy_pb2.HeaderValue) -> str:
 
 
 def request_headers(  # noqa: C901
-    request: ext_proc_pb2.ProcessingRequest, admission: AdmissionEnvelope
+    request: ext_proc_pb2.ProcessingRequest,
+    admission: AdmissionEnvelope,
+    client_profiles: ClientProfiles | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     """Validate transport while keeping credential values out of retained state."""
     items = request.request_headers.headers.headers
@@ -246,34 +250,10 @@ def request_headers(  # noqa: C901
         if authority is None or len(names) != len(set(names)):
             raise GatewayPolicyError("invalid_request")
         _validate_copilot_origin(items, authority)
-        removed.extend(_copilot_removed_headers(items))
+        removed.extend(_copilot_removed_headers(items, admission, client_profiles))
         headers = {key: value for key, value in headers.items() if key not in removed}
         removed = sorted(set(removed))
     return headers, removed
-
-
-_IDE_VERSION = r"[0-9]{1,10}(?:\.[0-9]{1,10}){1,3}"
-_CHANNEL = r"-(?:insider|pre|rc)(?:\.[0-9]{1,10})?"
-_COPILOT_CLIENT_HEADERS = {
-    "anthropic-version": r"2023-06-01",
-    "accept": r"(?:application/json|text/event-stream|\*/\*)",
-    "editor-version": (
-        rf"(?i)(?:vscode(?:-insiders)?|visualstudio|vs)/{_IDE_VERSION}"
-        rf"(?:{_CHANNEL}|\+[0-9]{{1,10}}\.[0-9]{{1,10}})?"
-    ),
-    "editor-plugin-version": (
-        rf"(?i)copilot(?:-chat)?/{_IDE_VERSION}(?:{_CHANNEL}|\+[a-f0-9]{{7,40}})?"
-    ),
-    "copilot-language-server-version": rf"{_IDE_VERSION}(?:{_CHANNEL})?",
-    "copilot-integration-id": r"(?:vscode|vs|visualstudio)-chat",
-    "openai-organization": r"github-copilot",
-    "openai-intent": r"copilot-(?:ghost|panel)|conversation-(?:panel|inline|agent)",
-    "x-interaction-type": r"conversation-(?:panel|inline|agent|background|subagent)",
-    "x-github-api-version": r"[0-9]{4}-[0-9]{2}-[0-9]{2}",
-    "x-initiator": r"user|agent",
-    "x-policy-id": r"nil",
-    "x-request-id": r"[A-Fa-f0-9-]{32,36}",
-}
 
 
 def _validate_copilot_origin(items: Iterable[shared_envoy_pb2.HeaderValue], authority: str) -> None:
@@ -290,7 +270,11 @@ def _validate_copilot_origin(items: Iterable[shared_envoy_pb2.HeaderValue], auth
         raise GatewayPolicyError("invalid_request")
 
 
-def _copilot_removed_headers(items: Iterable[shared_envoy_pb2.HeaderValue]) -> list[str]:
+def _copilot_removed_headers(
+    items: Iterable[shared_envoy_pb2.HeaderValue],
+    admission: AdmissionEnvelope,
+    profiles: ClientProfiles | None,
+) -> list[str]:
     """Discard unreviewed IDE context headers before native provider dispatch."""
     transport = {
         ":authority",
@@ -303,12 +287,21 @@ def _copilot_removed_headers(items: Iterable[shared_envoy_pb2.HeaderValue]) -> l
         "content-encoding",
         "content-length",
     }
+    if profiles is not None:
+        context = admission.request_context
+        hints = NEGOTIATION_HEADERS | profiles.metadata
+        versions = {
+            item.key.lower(): header_value(item) for item in items if item.key.lower() in hints
+        }
+        transport.update(
+            profiles.negotiation_headers(versions, context.provider_id, context.policy_revision)
+        )
     return [
         item.key.lower()
         for item in items
         if item.key.lower() not in transport
         and (
-            (pattern := _COPILOT_CLIENT_HEADERS.get(item.key.lower())) is None
+            (pattern := CLIENT_HEADERS.get(item.key.lower())) is None
             or not re.fullmatch(pattern, header_value(item))
         )
     ]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from contextlib import asynccontextmanager
 from typing import cast
 from unittest.mock import MagicMock, Mock
@@ -15,6 +16,7 @@ from neurwerk_request_segments import extract_request, parse_request
 
 from agentgateway_extproc.config.settings import EngineSettings
 from agentgateway_extproc.gen import ext_proc_pb2, shared_envoy_pb2
+from agentgateway_extproc.lib import request_capture
 from agentgateway_extproc.lib.engine.client import EngineClient
 from agentgateway_extproc.models.destination import DESTINATION_POLICY_NAMESPACE
 
@@ -25,6 +27,63 @@ MODEL_POLICY: dict[str, object] = {
     "principal_id": "principal-1",
     "models": {"test": True},
 }
+
+
+@pytest.fixture
+def capture_sink(monkeypatch):
+    """Use the production asynchronous exporter with a synthetic receiver."""
+
+    def install(binding, *, exchange=True, principal="example-subject"):
+        scope = request_capture._Scope(
+            principal_id=principal,
+            binding=binding,
+            session="b" * 32,
+            nonce="c" * 64,
+            expires=int(time.time()) + 600,
+            exchange=exchange,
+            connect=False,
+        )
+        records = []
+
+        @asynccontextmanager
+        async def receive(url, *, data, headers, allow_redirects):
+            assert not allow_redirects
+            records.append(json.loads(data))
+            yield Mock(status=202)
+
+        client = Mock(spec=aiohttp.ClientSession)
+        client.post = receive
+        session = request_capture._Session(scope, client)
+        session.replica = 0
+        session.lease_id = "d" * 32
+        session.lease = time.monotonic() + 60
+        monkeypatch.setitem(request_capture._active, scope.session, session)
+        return session, records
+
+    return install
+
+
+@pytest.fixture
+def client_profiles():
+    return {
+        "providerId": "github-copilot",
+        "policyRevision": "a" * 64,
+        "apiVersionPattern": "^2025-01-01$",
+        "clients": [
+            {
+                "integrationIds": ["vscode-chat"],
+                "editorVersionPattern": r"^vscode/1\.123\.4$",
+                "pluginVersionPattern": "^copilot-chat/1$",
+                "discardHeaders": ["vscode-sessionid"],
+            },
+            {
+                "integrationIds": ["vs-chat"],
+                "editorVersionPattern": r"^VS/Lab/1\.2\.3$",
+                "pluginVersionPattern": "^copilot-vs-chat/1$",
+                "discardHeaders": ["x-client-session-id"],
+            },
+        ],
+    }
 
 
 def mock_http_session(**kwargs) -> aiohttp.ClientSession:

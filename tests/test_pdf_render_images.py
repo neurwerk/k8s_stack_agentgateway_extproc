@@ -339,7 +339,12 @@ async def test_local_admission_retained_until_worker_drains(real_children, cance
         return ["unused"]
 
     part = EngineAttachmentPart.model_validate(pdf_part(1))
-    with patch("agentgateway_extproc.lib.local_attachments.render_pdf", side_effect=held_render):
+    # Keep the short worker timeout independent of PDF probe subprocess startup.
+    # The successful retry below still runs both real children.
+    with (
+        patch("agentgateway_extproc.lib.documents._pdf_pages", return_value=1),
+        patch("agentgateway_extproc.lib.local_attachments.render_pdf", side_effect=held_render),
+    ):
         task = asyncio.create_task(
             local.prepare([part], ImageBatch(protect_faces=False), "render-images")
         )
@@ -347,8 +352,11 @@ async def test_local_admission_retained_until_worker_drains(real_children, cance
             assert await asyncio.to_thread(entered.wait, 3)
             if cancel:
                 task.cancel()
-            with pytest.raises(asyncio.CancelledError if cancel else DocumentError):
+            with pytest.raises(asyncio.CancelledError if cancel else DocumentError) as failure:
                 await task
+            if not cancel:
+                assert isinstance(failure.value, DocumentError)
+                assert failure.value.status == 504
             with pytest.raises(DocumentError) as error:
                 await local.prepare([part], ImageBatch(), "render-images")
             assert error.value.reason == "extraction_unavailable"

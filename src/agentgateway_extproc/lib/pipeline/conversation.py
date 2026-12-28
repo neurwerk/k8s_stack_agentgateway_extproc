@@ -279,8 +279,7 @@ class ResponseOperation:
         pending = frozenset(self.processor.call_ids)
         if not response_id or len(snapshot.calls) + len(pending) > _MAX_CALLS:
             raise InvalidEngineReplyError
-        self._handler.response_processed = True
-        await self._handler._record_reasoning()
+        await self._handler.record_reasoning()
         self._state._commit(
             response_id,
             replace(snapshot, calls=snapshot.calls | pending, pending=pending),

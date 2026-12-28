@@ -1,5 +1,6 @@
 """Native extraction, routing and streaming boundaries with synthetic credentials."""
 
+import asyncio
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -13,6 +14,8 @@ from agentgateway_extproc.config.settings import EngineSettings, Settings
 from agentgateway_extproc.controllers.grpc_servicer import ExtProcServicer
 from agentgateway_extproc.lib.engine.client import EngineClient
 from agentgateway_extproc.lib.notice.inject import NOTICE_HEADING
+from agentgateway_extproc.lib.notice.preferences import NoticePreferences
+from agentgateway_extproc.lib.pipeline.conversation import ConversationState
 from agentgateway_extproc.lib.pipeline.copilot_stream import CopilotCompletionStream
 from agentgateway_extproc.lib.pipeline.guard import GUARD_INSTRUCTION
 from agentgateway_extproc.lib.pipeline.mcp_sources import source_marker
@@ -38,6 +41,7 @@ from .conftest import (
 )
 from .openai_fixtures import stream_events as openai_stream_events
 from .test_fail_closed import FakeAioContext, StreamAbortedError
+from .test_reasoning import reasoning_engine as reasoning_engine
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CREDENTIAL = "provider-credential-sentinel"
@@ -1031,28 +1035,36 @@ async def test_subscription_chat_never_releases_unverified_calls(failure, native
 
 
 @pytest.mark.parametrize(
-    "failure", ["none", "incomplete", "duplicate_end", "model", "history", "schema"]
+    "failure", ["none", "incomplete", "duplicate_end", "model", "history", "schema", "uuid"]
 )
 async def test_subscription_messages_lifecycle(failure, native_engine):
     client, calls = native_engine
     turn = subscription_turn("messages")
-    admission = turn[0]
+    admission, _, payload = turn
+    item_id = {"type": "string", "format": "uuid"}
+    payload["tools"][0]["input_schema"]["properties"]["item_id"] = item_id
+    arguments = payload["messages"][1]["content"][0]["input"]
+    arguments["item_id"] = "aBcd1234-5678-4012-aBCD-1234567890ab"
     handler, wire = await start_subscription(turn, client)
+    assert wire["tools"][0]["input_schema"]["properties"]["item_id"] == item_id
     assert wire["thinking"] == {"type": "adaptive", "display": "summarized"}
     assert "temperature" not in wire
-    assert {"stop_here", "summary", "auto", "lookup", "call-1", "extraFlag", "medium", "4096"} <= {
-        s["text"] for s in calls[0]["segments"]
-    }
+    inspected = {s["text"] for s in calls[0]["segments"]}
+    assert {"stop_here", "summary", "auto", "lookup", "call-1", "extraFlag"} <= inspected
+    assert {"medium", "4096", "format", "uuid"} <= inspected
     events = stream_events("anthropic")
     events[0]["message"].update(
         model="wrong" if failure == "model" else "claude-sonnet-5-5", metadata={"x": "opaque"}
     )
-    events[-2]["delta"]["stop_details"] = {"x": "opaque"}
+    events[-2]["delta"].update(stop_details={"x": "opaque"}, metadata={"id": "opaque"})
     if failure == "history":
         events[6]["content_block"]["id"] = "call-1"
     if failure == "schema":
         events[7]["delta"]["partial_json"] = '{"other":"'
         events[8]["delta"]["partial_json"] = 'value"}'
+    if failure == "uuid":
+        events[7]["delta"]["partial_json"] = '{"person":"test","item_id":"'
+        events[8]["delta"]["partial_json"] = 'not-a-uuid"}'
     if failure == "model":
         with pytest.raises(InvalidReversalError):
             await stream_part(handler, admission, sse_bytes("anthropic", events[:1]))
@@ -1078,7 +1090,7 @@ async def test_subscription_messages_lifecycle(failure, native_engine):
     )
     assert b"Jane Doe" in early and b"opaque" not in early and b"thinking" not in early
     assert json.loads(SseDecoder().feed(early.decode(), final=True)[2].data)["index"] == 0
-    if failure in ("schema", "history"):
+    if failure in ("schema", "history", "uuid"):
         with pytest.raises(InvalidReversalError):
             await stream_part(handler, admission, sse_bytes("anthropic", events[6:]))
         return
@@ -1087,7 +1099,7 @@ async def test_subscription_messages_lifecycle(failure, native_engine):
         with pytest.raises(InvalidReversalError):
             await stream_part(handler, admission, b"", final=True)
         return
-    end = sse_bytes("anthropic", events[-1:]) + b"data: [DONE]\n\n"
+    end = sse_bytes("anthropic", events[-1:]) + b"event: message\ndata: [DONE]\n\n"
     assert not await stream_part(handler, admission, end)
     if failure == "duplicate_end":
         with pytest.raises(InvalidReversalError):
@@ -1096,6 +1108,31 @@ async def test_subscription_messages_lifecycle(failure, native_engine):
     released = await stream_part(handler, admission, b"", final=True)
     assert b"Jane Doe" in released and b"message_stop" in released
     assert b"opaque" not in released and b"[DONE]" not in released
+
+
+@pytest.mark.parametrize(
+    ("kind", "value_format", "value"),
+    [
+        ("string", "date-time", "2026-01-01T00:00:00Z"),
+        ("string", None, "test"),
+        ("integer", "uuid", 1),
+        ("string", "uuid", "abcd123456784012abcd1234567890ab"),
+        ("string", "uuid", "abcd1234-5678-4012-abcd-1234567890a\u0661"),
+    ],
+)
+async def test_subscription_rejects_unsupported_format_or_invalid_uuid_before_scan(
+    kind, value_format, value, native_engine
+):
+    client, calls = native_engine
+    admission, headers, payload = subscription_turn("messages")
+    properties = payload["tools"][0]["input_schema"]["properties"]
+    properties["item_id"] = {"type": kind, "format": value_format}
+    payload["messages"][1]["content"][0]["input"]["item_id"] = value
+    handler = StreamHandler(client)
+    await handler.handle(header_request(headers, policy=admission))
+    with pytest.raises(GatewayPolicyError):
+        await handler.handle(body_request(encoded(payload), policy=admission))
+    assert not calls
 
 
 @pytest.mark.parametrize("failure", ["enum", "id", "number", "stop", "orphan", "media", "rebuild"])
@@ -1176,10 +1213,13 @@ async def test_copilot_mixed_policy_and_overlap(
         assert result.immediate_response.status.code == 403
 
 
-async def test_copilot_get_errors_result_streams_restored_text(diagnostic_turn, native_engine):
+async def test_copilot_get_errors_result_streams_restored_text(
+    diagnostic_turn, native_engine, capture_sink
+):
     admission, headers, payload = diagnostic_turn
     client, _ = native_engine
-    handler = StreamHandler(client)
+    session, records = capture_sink("copilot-chat")
+    handler = StreamHandler(client, Settings(request_capture_id=session.scope.session))
     await handler.handle(header_request(headers, policy=admission))
     await handler.handle(body_request(encoded(payload), policy=admission))
     await handler.handle(response_headers("text/event-stream", policy=admission))
@@ -1191,6 +1231,9 @@ async def test_copilot_get_errors_result_streams_restored_text(diagnostic_turn, 
         frame = diagnostic_chunk({"content": text}, finish, include_metadata=not finish)
         if finish:
             frame += b"data: [DONE]\n\n"
+        else:
+            await handler.handle(response_body(frame[:7], end_of_stream=False, policy=admission))
+            frame = frame[7:]
         res = await handler.handle(
             response_body(frame, end_of_stream=bool(finish), policy=admission)
         )
@@ -1205,6 +1248,27 @@ async def test_copilot_get_errors_result_streams_restored_text(diagnostic_turn, 
         if finish:
             assert events[-1].data == "[DONE]"
     assert pieces == ["Checked ", "Jane Doe <"]
+    assert not records
+    handler.clear_sensitive_state()
+    await asyncio.gather(*session.tasks)
+    (record,) = records
+    assert record["transport"] == "sse" and record["outcome"] == "processed"
+    assert record["body"]["messages"][1]["content"] == payload["messages"][1]["content"]
+    transformed, *events = record["events"]
+    assert transformed["stage"] == "transformed"
+    assert REVERSIBLE_TOKEN in str(transformed) and "Jane Doe" not in str(transformed)
+    assert payload["messages"][2]["tool_calls"][0]["id"] not in str(record)
+    assert "fp_1234" not in str(record) and headers["authorization"] not in str(record)
+    assert [e["stage"] for e in events] == [
+        "provider",
+        "client",
+        "provider",
+        "provider",
+        "client",
+        "client",
+    ]
+    assert events[3]["data"] == events[-1]["data"] == "[DONE]"
+    assert events[4]["data"]["choices"][0]["delta"]["content"] == pieces[1]
 
 
 @pytest.mark.parametrize("failure", ["fingerprint", "partial_guard", "second_call"])
@@ -1335,16 +1399,80 @@ def inline_request():
     }
 
 
+async def test_copilot_unprojected_reader_keeps_base_inspection_only(native_engine):
+    client, calls = native_engine
+    admission, headers = copilot_route("inline")
+    hints = {
+        "editor-version": headers["editor-version"],
+        "editor-plugin-version": "copilot-chat/1.2.3",
+        "copilot-integration-id": "vscode-chat",
+        "x-github-api-version": "2025-01-01",
+    }
+    handler = StreamHandler(client)
+    result = await handler.handle(header_request(headers | hints, policy=admission))
+    assert result is not None
+    removed = set(result.request_headers.response.header_mutation.remove_headers)
+    assert hints.keys() <= removed and "authorization" not in removed
+    body = await handler.handle(body_request(encoded(inline_request()), policy=admission))
+    assert body is not None and len(calls) == 1
+    assert REVERSIBLE_TOKEN.encode() in body.request_body.response.body_mutation.body
+
+
+def test_client_profiles_require_a_matching_pod_revision(monkeypatch, client_profiles):
+    monkeypatch.setenv("EXTPROC_CLIENT_PROFILES", json.dumps(client_profiles))
+    with pytest.raises(ValueError, match="missing or stale client profiles"):
+        Settings()
+    monkeypatch.delenv("EXTPROC_CLIENT_PROFILES")
+    monkeypatch.setenv("EXTPROC_CLIENT_POLICY_REVISION", "a" * 64)
+    with pytest.raises(ValueError, match="missing or stale client profiles"):
+        Settings()
+    monkeypatch.setenv(
+        "EXTPROC_CLIENT_PROFILES", json.dumps(client_profiles | {"policyRevision": "b" * 64})
+    )
+    with pytest.raises(ValueError, match="missing or stale client profiles"):
+        Settings()
+
+
 async def test_copilot_inline_masks_all_strings_and_restores_split_completion(
-    native_engine, caplog
+    native_engine, caplog, monkeypatch, client_profiles
 ):
     client, calls = native_engine
     admission, headers = copilot_route("inline")
+    admission["request_context"]["policy_revision"] = "a" * 64
+    monkeypatch.setenv("EXTPROC_CLIENT_POLICY_REVISION", "a" * 64)
+    monkeypatch.setenv("EXTPROC_CLIENT_PROFILES", json.dumps(client_profiles))
+    base = headers.copy()
+    del base["editor-version"]
+    editor = {"editor-version": "unrecognized/1.0"}
+    integration = {"copilot-integration-id": "unknown"}
+    for hints in (editor, integration, editor | integration):
+        unknown = base | hints | {"x-github-api-version": "2025-01-01"}
+        reply = await StreamHandler(client).handle(header_request(unknown, policy=admission))
+        assert reply is not None
+        removed = set(reply.request_headers.response.header_mutation.remove_headers)
+        assert hints.keys() <= removed and "x-github-api-version" not in removed
+    for invalid in (
+        headers | {"copilot-integration-id": "vs-chat"},
+        headers | integration,
+        headers | editor | {"copilot-integration-id": "vs-chat"},
+        headers | editor | integration | {"x-client-session-id": "discard"},
+        headers | {"editor-plugin-version": "unsupported"},
+        headers | {"x-client-session-id": "other-client"},
+        headers | {"vscode-sessionid": "x" * 513},
+    ):
+        with pytest.raises(GatewayPolicyError):
+            await StreamHandler(client).handle(header_request(invalid, policy=admission))
+    stale = admission | {
+        "request_context": admission["request_context"] | {"policy_revision": "b" * 64}
+    }
+    with pytest.raises(GatewayPolicyError):
+        await StreamHandler(client).handle(header_request(headers, policy=stale))
     handler = StreamHandler(client, Settings(log_level="DEBUG", error_log_level="debug"))
+    headers["vscode-sessionid"] = "discard"
     header_result = await handler.handle(header_request(headers, policy=admission))
     assert header_result is not None
     removed = set(header_result.request_headers.response.header_mutation.remove_headers)
-    assert {"proxy-authorization", "x-workspace-context"} <= removed
+    assert {"proxy-authorization", "x-workspace-context", "vscode-sessionid"} <= removed
     assert removed.isdisjoint({"authorization", "editor-version"})
     payload = inline_request()
     result = await handler.handle(body_request(encoded(payload), policy=admission))
@@ -1370,7 +1498,6 @@ async def test_copilot_inline_masks_all_strings_and_restores_split_completion(
     assert handler.request_context.request_text_inspection == "scanned"
     assert handler.request_context.requested_model == "provider-chat"
     assert handler.request_context.destination_id == "example-chat"
-    assert handler.request_diagnostic is None
     await handler.handle(response_headers("text/event-stream", policy=admission))
     emitted = []
     for text, reason in [
@@ -1502,6 +1629,443 @@ async def test_copilot_socket_protects_text_and_denies_provider_tools(engine_cli
     with pytest.raises(InvalidReversalError, match="tool call limit"):
         for event in openai_stream_events("responses", tools=True):
             processor.feed(event)
+
+
+def copilot_socket(client, *, business=False, subscription=True, notices=True):
+    state = ConversationState()
+    admission, headers, payload = subscription_turn("responses")
+    if not subscription:
+        admission, headers = copilot_route("responses")
+    if business:
+        admission["request_context"]["upstream_authority"] = "api.business.githubcopilot.com"
+        headers[":authority"] = "api.business.githubcopilot.com:443"
+
+    async def prepare(parent=None):
+        handler = StreamHandler(client)
+        await handler.handle(header_request(headers, policy=admission))
+        if not notices:
+            handler.notice_preferences = NoticePreferences(notices_enabled=False)
+        create = {"type": "response.create", **payload}
+        if parent is not None:
+            create["previous_response_id"] = parent
+        return await state.prepare(handler, create)
+
+    return prepare
+
+
+@pytest.fixture
+async def copilot_continuation(native_engine):
+    prepare = copilot_socket(native_engine[0])
+    root = await prepare()
+    for event in openai_stream_events("responses"):
+        if "response" in event:
+            event["response"]["id"] = "root"
+            del event["response"]["previous_response_id"]
+        await root.feed(event)
+    return prepare
+
+
+def business_events(handle, parent=None, *, reasoning=False):
+    events = openai_stream_events("responses", reasoning=reasoning)
+    events.insert(1, {**deepcopy(events[0]), "type": "response.in_progress"})
+    events.insert(
+        -1,
+        {
+            "type": "response.metadata",
+            "response_id": handle,
+            "metadata": {"type": "safety_buffering", "use_cases": [], "reasons": []},
+        },
+    )
+    for sequence, event in enumerate(events):
+        event.update(sequence_number=sequence, headers={"X-Request-Id": "private-header"})
+        if "response" in event:
+            event["response"].update(
+                id=handle,
+                previous_response_id=parent,
+                image={"context_compression": "enabled"},
+                input_transformations=[],
+            )
+    events[-1].update(
+        copilot_annotations={},
+        copilot_usage={"details": [{"model": "private-model"}], "total_nano_aiu": 999},
+        copilot_quota_snapshots={"chat": {"entitlement": "private-quota", "remaining": 123}},
+    )
+    return events
+
+
+@pytest.mark.parametrize("size", [257, 1024])
+async def test_business_socket_preserves_full_handles_and_only_response_usage(native_engine, size):
+    prepare = copilot_socket(native_engine[0], business=True)
+    prefix = "resp_~+/:;=.-".ljust(size - 1, "a")
+    parent = None
+    for handle in (prefix + "A", prefix + "B"):
+        operation = await prepare(parent)
+        assert operation.payload.get("previous_response_id") == parent
+        output = []
+        for event in business_events(handle, parent):
+            batch = await operation.feed(event)
+            if event["type"] == "response.output_text.done":
+                assert not batch and "Jane Doe" in "".join(e.get("delta", "") for e in output)
+            output.extend(batch)
+        assert operation.processor.response_id == handle
+        assert operation.processor.outcome == "completed"
+        assert operation.processor.usage == {
+            "input_tokens": 20,
+            "output_tokens": 10,
+            "total_tokens": 30,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0},
+        }
+        assert all(
+            "headers" not in e and not any(k.startswith("copilot_") for k in e) for e in output
+        )
+        assert "private-" not in str(output)
+        assert next(e["response_id"] for e in output if e["type"] == "response.metadata") == handle
+        snapshots = [e["response"] for e in output if "response" in e]
+        assert len(snapshots) == 3
+        for snapshot in snapshots:
+            assert snapshot["id"] == handle and snapshot["previous_response_id"] == parent
+            assert "image" not in snapshot and "input_transformations" not in snapshot
+        text = "".join(e.get("delta", "") for e in output)
+        assert NOTICE_HEADING in text and text == snapshots[-1]["output"][0]["content"][0]["text"]
+        parent = handle
+    assert (await prepare(parent)).payload["previous_response_id"] == prefix + "B"
+    with pytest.raises(GatewayPolicyError):
+        await prepare(prefix)
+
+
+@pytest.mark.parametrize("outcome", ["completed", "incomplete", "failed", "invalid"])
+async def test_business_socket_defers_message_done_even_without_notices(reasoning_engine, outcome):
+    client, state = reasoning_engine
+    prepare = copilot_socket(client, business=True, notices=False)
+    operation = await prepare()
+    *prefix, message, metadata, terminal = business_events("root", reasoning=True)
+    streamed = [reply for event in prefix for reply in await operation.feed(event)]
+    closed = [e["item"]["type"] for e in streamed if e["type"] == "response.output_item.done"]
+    assert closed == ["reasoning"]
+    assert streamed[-2]["text"] == streamed[-1]["part"]["text"] == "Jane Doe"
+    text = "".join(e["delta"] for e in streamed if e["type"] == "response.output_text.delta")
+    assert text == "Jane Doe"
+    assert not await operation.feed(message)
+    assert not await operation.feed(metadata)
+    assert not state["receipts"]
+
+    response = terminal["response"]
+    if outcome in {"failed", "incomplete"}:
+        response["status"] = outcome
+        terminal = {
+            "type": f"response.{outcome}",
+            "sequence_number": terminal["sequence_number"],
+            "response": response,
+        }
+    if outcome == "invalid":
+        response["usage"]["total_tokens"] = 31
+        with pytest.raises(InvalidReversalError):
+            await operation.feed(terminal)
+        assert operation.processor.usage is None
+    elif outcome == "failed":
+        response["error"] = {"code": "processing_error", "message": "private"}
+        (error,) = await operation.feed(terminal)
+        assert error["type"] == "response.failed" and not error["response"]["output"]
+        assert "private" not in str(error)
+    else:
+        if outcome == "incomplete":
+            response["incomplete_details"] = {"reason": "max_output_tokens"}
+        item, facts, end = await operation.feed(terminal)
+        assert item["type"] == "response.output_item.done" and facts["type"] == "response.metadata"
+        assert item["item"] == end["response"]["output"][-1]
+        assert item["item"]["content"][0]["text"] == "Jane Doe"
+        assert end["type"] == f"response.{outcome}"
+        assert operation.processor.usage["total_tokens"] == 30
+        if outcome == "completed":
+            assert len(state["receipts"]) == 1
+            assert (await prepare("root")).payload["previous_response_id"] == "root"
+            return
+        assert end["response"]["incomplete_details"] == {"reason": "max_output_tokens"}
+    assert not state["receipts"]
+    with pytest.raises(GatewayPolicyError):
+        await prepare("root")
+
+
+@pytest.mark.parametrize(
+    "outcome,usage",
+    [
+        ("completed", None),
+        ("completed", {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}),
+        ("incomplete", {"input_tokens_details": {"cached_tokens": 2}, "total_tokens": 3}),
+    ],
+)
+async def test_business_socket_accounts_only_the_validated_terminal(native_engine, outcome, usage):
+    operation = await copilot_socket(native_engine[0], business=True)()
+    events = business_events("root")
+    events[0]["response"]["usage"] = {"total_tokens": 0}
+    events[1]["response"]["usage"] = {"input_tokens": 12}
+    for event in events[:-1]:
+        await operation.feed(event)
+        assert operation.processor.usage is None
+    terminal = events[-1]
+    terminal["response"]["usage"] = usage
+    if outcome == "incomplete":
+        terminal = {
+            "type": "response.incomplete",
+            "sequence_number": terminal["sequence_number"],
+            "response": {
+                **terminal["response"],
+                "status": outcome,
+                "incomplete_details": {"reason": "max_output_tokens"},
+            },
+        }
+    await operation.feed(terminal)
+    assert operation.processor.outcome == outcome
+    assert operation.processor.usage == usage
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"total_tokens": 31},
+        {"input_tokens_details": {"cached_tokens": 21}},
+        {"input_tokens_details": {"cache_write_tokens": 21}},
+        {"output_tokens_details": {"reasoning_tokens": 11}},
+        {"output_tokens_details": {"reasoning_tokens": 1.5}},
+        {"input_tokens": None, "total_tokens": 10, "input_tokens_details": {"cached_tokens": 1}},
+    ],
+)
+async def test_business_socket_rejects_impossible_terminal_counts(native_engine, change):
+    prepare = copilot_socket(native_engine[0], business=True)
+    operation = await prepare()
+    events = business_events("root")
+    events[-1]["response"]["usage"].update(change)
+    output = [reply for event in events[:-1] for reply in await operation.feed(event)]
+    with pytest.raises(InvalidReversalError):
+        await operation.feed(events[-1])
+    assert not any(e["type"].endswith(".done") for e in output)
+    assert not operation.processor.terminal and operation.processor.usage is None
+    with pytest.raises(GatewayPolicyError):
+        await prepare("root")
+
+
+@pytest.mark.parametrize("stage", ["in_progress", "metadata", "completed", "parent"])
+async def test_business_socket_never_publishes_a_swapped_child(native_engine, stage):
+    prepare = copilot_socket(native_engine[0], business=True)
+    root = await prepare()
+    prefix = "r" * 1023
+    parent, child = prefix + "A", prefix + "B"
+    for event in business_events(parent):
+        await root.feed(event)
+    operation = await prepare(parent)
+    for event in business_events(child, parent):
+        if stage == "parent":
+            event["response"]["previous_response_id"] = prefix
+        elif event["type"] != f"response.{stage}":
+            await operation.feed(event)
+            continue
+        elif stage == "metadata":
+            event["response_id"] = parent
+        else:
+            event["response"]["id"] = parent
+        with pytest.raises(InvalidReversalError):
+            await operation.feed(event)
+        break
+    else:
+        pytest.fail("missing response event")
+    assert not operation.processor.terminal
+    with pytest.raises(GatewayPolicyError):
+        await prepare(child)
+
+
+@pytest.mark.parametrize("subscription", [False, True])
+@pytest.mark.parametrize("field", ["headers", "id"])
+async def test_socket_extensions_require_business_subscription(native_engine, subscription, field):
+    prepare = copilot_socket(native_engine[0], business=not subscription, subscription=subscription)
+    operation = await prepare()
+    event = openai_stream_events("responses")[0]
+    if field == "headers":
+        event["headers"] = {"X-Request-Id": "private"}
+    else:
+        event["response"]["id"] = "x" * 257
+    with pytest.raises(InvalidReversalError):
+        await operation.feed(event)
+
+
+@pytest.mark.parametrize("case", ["missing", "generic", "conflict", "invalid_usage"])
+async def test_business_failed_continuation_requires_consistent_evidence(native_engine, case):
+    prepare = copilot_socket(native_engine[0], business=True)
+    parent, child = "r" * 1023 + "A", "r" * 1023 + "B"
+    root = await prepare()
+    for event in business_events(parent):
+        await root.feed(event)
+    operation = await prepare(parent)
+    start, *_, end = business_events(child, parent)
+    await operation.feed(start)
+    response = end["response"]
+    response.update(
+        status="failed",
+        error={"code": "previous_response_not_found", "message": "private-detail"},
+    )
+    del response["previous_response_id"]
+    failed = {"type": "response.failed", "sequence_number": 1, "response": response}
+    if case == "conflict":
+        response["previous_response_id"] = parent[:-1]
+    if case == "invalid_usage":
+        response["usage"]["total_tokens"] = True
+    if case == "generic":
+        response["error"]["code"] = "processing_error"
+    if case in {"missing", "generic"}:
+        (reply,) = await operation.feed(failed)
+        assert operation.processor.outcome == "failed"
+        assert reply["response"]["id"] == child and not reply["response"]["output"]
+        assert reply["response"]["error"]["code"] == "server_error"
+        assert "private-detail" not in str(reply)
+        assert "previous_response_not_found" not in str(reply)
+        assert operation.processor.usage["total_tokens"] == 30
+    else:
+        with pytest.raises(InvalidReversalError):
+            await operation.feed(failed)
+        assert not operation.processor.terminal and operation.processor.usage is None
+    if case == "missing":
+        with pytest.raises(GatewayPolicyError):
+            await prepare(parent)
+    else:
+        assert (await prepare(parent)).payload["previous_response_id"] == parent
+    with pytest.raises(GatewayPolicyError):
+        await prepare(child)
+
+
+@pytest.mark.parametrize("parent", [None, "root"])
+@pytest.mark.parametrize("flat", [False, True])
+async def test_business_provider_error_never_requests_user_replay(native_engine, parent, flat):
+    prepare = copilot_socket(native_engine[0], business=True)
+    if parent:
+        root = await prepare()
+        for event in business_events(parent):
+            await root.feed(event)
+    operation = await prepare(parent)
+    error = {"code": "previous_response_not_found", "message": "private provider detail"}
+    if flat:
+        event = {"type": "error", "sequence_number": 0, **error}
+    else:
+        event = {"type": "error", "error": error}
+    (reply,) = await operation.feed(event)
+    assert reply == {
+        "type": "error",
+        "error": {
+            "type": "server_error",
+            "code": "server_error",
+            "message": "Provider request failed.",
+        },
+    }
+    assert operation.processor.outcome == "error" and operation.processor.usage is None
+    if parent:
+        with pytest.raises(GatewayPolicyError):
+            await prepare(parent)
+
+
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        (("response", "id"), "a" * 1025),
+        (("response", "id"), "a" * 256 + "\n"),
+        (("response", "id"), "a" * 256 + "é"),
+        (("response", "image"), {"context_compression": "enabled", "url": "private"}),
+        (("response", "input_transformations"), [{"text": "private"}]),
+        (("headers",), {"field": ["private"]}),
+        (("headers",), {str(i): "v" for i in range(65)}),
+        (("headers",), {"h": "é" * 8188 + "a"}),
+        (("copilot_annotations",), {"text": "private"}),
+        (("copilot_usage",), {"total_nano_aiu": 10}),
+        (("type",), "response.unreviewed"),
+    ],
+)
+async def test_business_socket_rejects_unqualified_envelopes(native_engine, path, value):
+    operation = await copilot_socket(native_engine[0], business=True)()
+    event = business_events("root")[0]
+    target = event if len(path) == 1 else event[path[0]]
+    target[path[-1]] = value
+    with pytest.raises(InvalidReversalError):
+        await operation.feed(event)
+    assert operation.processor.response_id is None
+
+
+@pytest.mark.parametrize("field", ["item_id", "content", "quota", "restoration"])
+async def test_business_socket_extensions_do_not_open_content_or_release_invalid_tail(
+    native_engine, field
+):
+    prepare = copilot_socket(native_engine[0], business=True)
+    operation = await prepare()
+    events = business_events("root")
+    events[0]["headers"] = {"h": "é" * 8188}
+    events[1]["headers"] = {str(i): "v" for i in range(64)}
+    if field == "item_id":
+        events[2]["item"]["id"] = "a" * 257
+    elif field == "content":
+        events[-1]["response"]["output"][0]["content"][0]["extra"] = "private"
+    elif field == "restoration":
+        events[-1]["response"]["metadata"] = {"unknown": REVERSIBLE_TOKEN.replace("0", "1")}
+    else:
+        events[-1]["copilot_quota_snapshots"] = {"chat": {"field": "é" * 8192}}
+    rejected = 2 if field == "item_id" else len(events) - 1
+    output = [reply for event in events[:rejected] for reply in await operation.feed(event)]
+    with pytest.raises(InvalidReversalError):
+        await operation.feed(events[rejected])
+    assert not any(e["type"].endswith(".done") for e in output)
+    assert not operation.processor.terminal and operation.processor.usage is None
+    with pytest.raises(GatewayPolicyError):
+        await prepare("root")
+
+
+@pytest.mark.parametrize(
+    "stage,parent",
+    [
+        ("created", "omitted"),
+        ("created", None),
+        ("in_progress", "omitted"),
+        ("completed", "omitted"),
+        ("completed", "other"),
+    ],
+)
+async def test_copilot_continuation_requires_parent_on_each_snapshot(
+    copilot_continuation, stage, parent
+):
+    child = await copilot_continuation("root")
+    events = openai_stream_events("responses")
+    events.insert(1, {**deepcopy(events[0]), "type": "response.in_progress"})
+    for sequence, event in enumerate(events):
+        event["sequence_number"] = sequence
+        if "response" in event:
+            event["response"].update(id="child", previous_response_id="root")
+        if event["type"] == f"response.{stage}":
+            if parent == "omitted":
+                del event["response"]["previous_response_id"]
+            else:
+                event["response"]["previous_response_id"] = parent
+            with pytest.raises(InvalidReversalError, match="parent identity"):
+                await child.feed(event)
+            break
+        await child.feed(event)
+    else:
+        pytest.fail("missing lifecycle snapshot")
+    with pytest.raises(GatewayPolicyError) as error:
+        await copilot_continuation("child")
+    assert error.value.code == "invalid_request"
+
+
+async def test_copilot_verified_child_can_continue_until_provider_forgets_it(copilot_continuation):
+    child = await copilot_continuation("root")
+    output = []
+    for event in openai_stream_events("responses"):
+        if "response" in event:
+            event["response"].update(id="child", previous_response_id="root")
+        output.extend(await child.feed(event))
+    assert output[-1]["response"]["previous_response_id"] == "root"
+    assert "Jane Doe" in "".join(event.get("delta", "") for event in output)
+    followup = await copilot_continuation("child")
+    missing = {"code": "previous_response_not_found", "message": "private provider detail"}
+    reply = await followup.feed({"type": "error", "error": missing})
+    assert reply[0]["error"]["code"] == missing["code"] and missing["message"] not in str(reply)
+    with pytest.raises(GatewayPolicyError) as error:
+        await copilot_continuation("child")
+    assert error.value.code == "invalid_request"
 
 
 @pytest.mark.parametrize("case", ["covered", "uncovered", "lane", "model", "tools", "cached"])
