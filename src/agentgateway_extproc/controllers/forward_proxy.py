@@ -32,17 +32,20 @@ _BRIDGE = (
 )
 _LIMIT = 16_384
 _DNS = r"^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$"
+_NON_PUBLIC = (".localhost", ".local", ".internal", ".svc", ".arpa", ".onion", ".invalid", ".test")
 type _Host = Annotated[str, Field(pattern=_DNS, max_length=253)]
 type _Identity = Annotated[str, AfterValidator(_validated_principal)]
 
 
 class TunnelPolicy(BaseModel):
-    """The chart selects exact destinations; a CONNECT cannot choose its mode."""
+    """Only an explicit public policy permits fallback outside inspected destinations."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     revision: str = Field(pattern=r"^[a-f0-9]{64}$")
     inspect: tuple[_Host, ...] = Field(min_length=1, max_length=64)
-    passthrough: tuple[_Host, ...] = Field(max_length=256)
+    # Older projections permit only their exact passthrough hosts.
+    passthrough: tuple[_Host, ...] = Field(default=(), max_length=256)
+    public_except: frozenset[str] | None = Field(default=None, alias="publicExcept")
     idle_seconds: int = Field(alias="idleSeconds", strict=True, ge=660, le=7200)
 
     @model_validator(mode="after")
@@ -51,7 +54,17 @@ class TunnelPolicy(BaseModel):
         hosts = self.inspect + self.passthrough
         if len(set(hosts)) != len(hosts):
             raise ValueError("ambiguous tunnel destination")  # noqa: TRY003
+        if self.public_except is not None and (
+            self.passthrough or not self.public_except.issuperset(self.inspect)
+        ):
+            raise ValueError("inconsistent public tunnel policy")  # noqa: TRY003
         return self
+
+    def permits_passthrough(self, host: str) -> bool:
+        """The gateway also checks SNI and the resolved address when it connects."""
+        if self.public_except is None:
+            return host in self.passthrough
+        return host not in self.public_except and not host.endswith(_NON_PUBLIC)
 
 
 class _Decision(AdmissionModel):
@@ -160,7 +173,7 @@ async def _handoff(request: _Connect, policy: TunnelPolicy, pool: aiohttp.Client
             credential_kind=decision.credential_kind,
         )
         fields.append(f"Proxy-Authorization: {request.credential}")
-    elif request.host in policy.passthrough:
+    elif policy.permits_passthrough(request.host):
         record["mode"] = "passthrough"
     else:
         raise _ConnectError(403)

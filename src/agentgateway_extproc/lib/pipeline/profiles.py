@@ -136,6 +136,42 @@ def header_value(header: shared_envoy_pb2.HeaderValue) -> str:
     return header.raw_value.decode(errors="replace") if header.raw_value else header.value
 
 
+DISCOVERY = "neurwerk.discovery"
+
+
+def discovery_removals(
+    request: ext_proc_pb2.ProcessingRequest, profiles: ClientProfiles | None
+) -> list[str]:
+    """Project a bodyless, gateway-authorized discovery GET onto provider headers."""
+    metadata = request.metadata_context.filter_metadata
+    fields = request.request_headers
+    if profiles is None or set(metadata) != {DISCOVERY} or not fields.end_of_stream:
+        raise GatewayPolicyError("permission_denied")
+    policy = metadata[DISCOVERY]
+    headers: dict[str, str] = {}
+    for item in fields.headers.headers:
+        name = item.key.lower()
+        if name in headers or (item.raw_value and item.value):
+            raise GatewayPolicyError("invalid_request")
+        headers[name] = header_value(item)
+    if (
+        set(policy) != {"provider_id", "policy_revision", "path"}
+        or headers.get(":method") != "GET"
+        or not headers.get(":path", "").startswith("/")
+        or headers.get(":path") != policy["path"]
+        or headers.get("content-length", "0") != "0"
+        or "transfer-encoding" in headers
+        or "upgrade" in headers
+        or not headers.get("authorization")
+    ):
+        raise GatewayPolicyError("invalid_request")
+    keep = {":method", ":path", ":authority", ":scheme", "host", "authorization"}
+    keep.update(
+        profiles.negotiation_headers(headers, policy["provider_id"], policy["policy_revision"])
+    )
+    return sorted(headers.keys() - keep)
+
+
 def request_headers(  # noqa: C901
     request: ext_proc_pb2.ProcessingRequest,
     admission: AdmissionEnvelope,

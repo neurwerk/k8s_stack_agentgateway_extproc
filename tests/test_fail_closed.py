@@ -9,10 +9,12 @@ import grpc
 import httpx
 import pytest
 
+from agentgateway_extproc.config.client_profiles import ClientProfiles
 from agentgateway_extproc.config.settings import EngineSettings, NativeSettings, Settings
 from agentgateway_extproc.controllers.grpc_servicer import ExtProcServicer
 from agentgateway_extproc.lib.engine.client import EngineClient
 from agentgateway_extproc.lib.native_admission import NATIVE_ADMISSION, NATIVE_PROOF
+from agentgateway_extproc.lib.pipeline.profiles import DISCOVERY
 from agentgateway_extproc.models.exceptions import ENGINE_ERROR_CONTRACT
 
 from .conftest import body_request, header_request, mock_http_session, request_json, segment_reply
@@ -142,6 +144,55 @@ async def test_grpc_servicer_does_not_forward_invalid_engine_error_body(caplog) 
         in json.loads(immediate.body)["error"]["message"]
     )
     assert upstream_text not in caplog.text
+
+
+async def test_only_authorized_bodyless_discovery_can_skip_inspection(client_profiles) -> None:
+    client = Mock(spec=EngineClient)
+    revision = client_profiles["policyRevision"]
+    settings = Settings(
+        client_profiles=ClientProfiles.model_validate(client_profiles),
+        client_policy_revision=revision,
+    )
+    policy = {"provider_id": "github-copilot", "policy_revision": revision, "path": "/models"}
+    headers = {
+        ":method": "GET",
+        ":path": "/models",
+        "authorization": "Bearer synthetic",
+        "editor-version": "copilot/1.0.104-3",
+        "x-private-client": "discard",
+    }
+
+    async def process(fields, rules=policy, *, terminal=True, mixed=False, config=settings):
+        async def requests():
+            request = header_request(fields, end_of_stream=terminal, policy=None)
+            metadata = request.metadata_context.filter_metadata
+            metadata[DISCOVERY].update(rules)
+            if mixed:
+                metadata["neurwerk.destination_policy"].update({"contract_version": 6})
+            yield request
+
+        service = ExtProcServicer(client, config)
+        (reply,) = [item async for item in service.Process(requests(), object())]
+        return reply
+
+    ok = await process(headers)
+    assert list(ok.request_headers.response.header_mutation.remove_headers) == ["x-private-client"]
+    for denied in (
+        await process(headers, config=Settings()),
+        await process(headers, mixed=True),
+        await process(headers, terminal=False),
+        await process(headers, policy | {"provider_id": "other"}),
+        await process(headers, policy | {"policy_revision": "f" * 64}),
+        await process(headers | {":method": "POST"}),
+        await process(headers | {":path": "/responses"}),
+        await process({":method": "GET", "authorization": "Bearer test"}, policy | {"path": None}),
+        await process(headers | {"content-length": "1"}),
+        await process(headers | {"transfer-encoding": "chunked"}),
+        await process(headers | {"upgrade": "websocket"}),
+        await process(headers | {"editor-version": "client/1 private"}),
+    ):
+        assert denied.immediate_response.status.code == 403
+    client.analyze_request.assert_not_called()
 
 
 async def test_header_only_request_fails_closed(engine_client) -> None:

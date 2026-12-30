@@ -36,9 +36,9 @@ from agentgateway_extproc.lib.pipeline.diagnostics import (
     safe_diagnostic,
 )
 from agentgateway_extproc.lib.pipeline.mcp import McpProtocolError, McpUnsupportedFeatureError
-from agentgateway_extproc.lib.pipeline.profiles import is_copilot
+from agentgateway_extproc.lib.pipeline.profiles import DISCOVERY, discovery_removals, is_copilot
 from agentgateway_extproc.lib.pipeline.request import immediate_response
-from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
+from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler, request_headers_response
 from agentgateway_extproc.lib.rejections import annotate_rejection, log_limit_rejection
 from agentgateway_extproc.metrics import active_streams, errors_total, response_failures_total
 from agentgateway_extproc.models.admission import COPILOT_SUBSCRIPTION
@@ -106,6 +106,14 @@ class ExtProcServicer(ext_proc_pb2_grpc.ExternalProcessorServicer):
         self._active += 1
         try:
             first = await anext(request_iterator, None)
+            if first is not None and DISCOVERY in first.metadata_context.filter_metadata:
+                try:
+                    removed = discovery_removals(first, self._settings.client_profiles)
+                except GatewayPolicyError:
+                    yield immediate_response(403, '{"error":"invalid discovery request"}')
+                    return
+                yield request_headers_response(removed)
+                return
             processing = (
                 self._process_native(first, request_iterator, correlation_id)
                 if first is not None and NATIVE_ADMISSION in first.metadata_context.filter_metadata

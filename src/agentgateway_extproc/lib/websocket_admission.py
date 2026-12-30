@@ -168,13 +168,10 @@ def _provider_headers(
                     request.headers, context.provider_id, context.policy_revision
                 )
             )
-        for name, pattern in CLIENT_HEADERS.items():
-            if name in {"accept", "anthropic-version", "x-request-id"}:
-                continue
+        for name in ("openai-intent", "x-initiator"):
             value = request.headers.get(name)
-            if value is not None and re.fullmatch(pattern, value):
+            if value is not None and re.fullmatch(CLIENT_HEADERS[name], value):
                 headers[name] = value
-        return headers
 
     beta = request.headers.get("OpenAI-Beta")
     if beta in {"responses_websockets=2026-02-06", "responses_websockets=2026-02-23"}:
