@@ -394,12 +394,12 @@ class StreamHandler:
                 )
                 self.response_api_kind = "mcp"
                 self.record_dispatch("mcp_lifecycle_pass")
-                return _request_headers_response(removed, policy=policy)
+                return request_headers_response(removed, policy=policy)
             if request.request_headers.end_of_stream:
                 self.request_processed = True
                 self.record_dispatch("protocol_failure")
                 return immediate_response(400, '{"error":"MCP request body required"}')
-            return _request_headers_response(removed, policy=policy)
+            return request_headers_response(removed, policy=policy)
         if self.preferences_client is not None:
             self.notice_preferences = await self.preferences_client.get(
                 self.admission.request_context
@@ -407,7 +407,7 @@ class StreamHandler:
         if request.request_headers.end_of_stream:
             self.request_processed = True
             return immediate_response(400, '{"error":"request body required"}')
-        return _request_headers_response(removed)
+        return request_headers_response(removed)
 
     async def _request_body(
         self, request: ext_proc_pb2.ProcessingRequest
@@ -953,11 +953,12 @@ def _utf8_decoder() -> codecs.IncrementalDecoder:
     return codecs.getincrementaldecoder("utf-8")(errors="strict")
 
 
-def _request_headers_response(
+def request_headers_response(
     removed: list[str],
     *,
     policy: McpDestinationPolicy | None = None,
 ) -> ext_proc_pb2.ProcessingResponse:
+    """Apply the validated request header projection before upstream dispatch."""
     response = ext_proc_pb2.ProcessingResponse(
         request_headers=ext_proc_pb2.HeadersResponse(
             response=ext_proc_pb2.CommonResponse(header_mutation={"remove_headers": removed})

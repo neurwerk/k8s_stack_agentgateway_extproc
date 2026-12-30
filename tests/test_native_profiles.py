@@ -1445,19 +1445,27 @@ async def test_copilot_inline_masks_all_strings_and_restores_split_completion(
     del base["editor-version"]
     editor = {"editor-version": "unrecognized/1.0"}
     integration = {"copilot-integration-id": "unknown"}
-    for hints in (editor, integration, editor | integration):
-        unknown = base | hints | {"x-github-api-version": "2025-01-01"}
+    for hints in (
+        editor,
+        integration,
+        editor | integration | {"editor-plugin-version": "plugin/2027.1-preview.4"},
+        {"editor-version": "copilot/1.0.104-3", "copilot-integration-id": "visualstudio-chat"},
+        {"editor-version": "copilot/3.2.0+build.8", "copilot-integration-id": "visualstudio-chat"},
+        {"editor-version": headers["editor-version"], "copilot-integration-id": "vs-chat"},
+    ):
+        discard = {"x-client-session-id": "discard", "x-new-client-metadata": "local"}
+        unknown = base | hints | discard | {"x-github-api-version": "2025-01-01"}
         reply = await StreamHandler(client).handle(header_request(unknown, policy=admission))
-        assert reply is not None
+        assert reply is not None and reply.HasField("request_headers")
         removed = set(reply.request_headers.response.header_mutation.remove_headers)
-        assert hints.keys() <= removed and "x-github-api-version" not in removed
+        assert hints.keys().isdisjoint(removed) and "x-github-api-version" not in removed
+        assert discard.keys() <= removed
     for invalid in (
-        headers | {"copilot-integration-id": "vs-chat"},
-        headers | integration,
-        headers | editor | {"copilot-integration-id": "vs-chat"},
-        headers | editor | integration | {"x-client-session-id": "discard"},
+        headers | {"editor-version": "client/1 private"},
+        headers | {"editor-version": "client/" + "1" * 250},
+        headers | {"copilot-integration-id": "unknown,other"},
         headers | {"editor-plugin-version": "unsupported"},
-        headers | {"x-client-session-id": "other-client"},
+        headers | {"x-github-api-version": "not-a-date"},
         headers | {"vscode-sessionid": "x" * 513},
     ):
         with pytest.raises(GatewayPolicyError):

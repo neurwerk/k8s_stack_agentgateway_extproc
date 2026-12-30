@@ -265,7 +265,9 @@ def _copilot_origins(handoff, file, host):
     file.write_text(json.dumps(catalog))
 
 
-async def test_ws_copilot_negotiation_requires_one_current_client(ws_upgrade, client_profiles):
+async def test_ws_copilot_negotiation_uses_provider_revision_not_client_identity(
+    ws_upgrade, client_profiles
+):
     _, handoff, request, file = ws_upgrade
     _copilot_origins(handoff, file, "api.business.githubcopilot.com")
 
@@ -284,17 +286,27 @@ async def test_ws_copilot_negotiation_requires_one_current_client(ws_upgrade, cl
     }
     editor = ("Editor-Version", "unrecognized/1.0")
     integration = ("Copilot-Integration-Id", "unknown")
-    for hints in ((editor,), (integration,), (editor, integration)):
-        base = await admission().accept(request(*hints))
-        assert base.headers == {"Authorization": "Bearer synthetic"}
-    for extra in (
+    sdk = ("Copilot-Integration-Id", "visualstudio-chat")
+    for hints in (
+        (),
+        (editor,),
+        (integration,),
+        (editor, integration, ("Editor-Plugin-Version", "plugin/3.1+preview")),
         (vs, ("Copilot-Integration-Id", "vscode-chat")),
-        (vs, integration),
-        (editor, ("Copilot-Integration-Id", "vs-chat")),
-        (editor, integration, session),
-        (vs, ("Editor-Plugin-Version", "copilot-chat/1")),
-        (vs, ("vscode-sessionid", "other-client")),
-        (session,),
+        (("Editor-Version", "copilot/1.0.104-3"), sdk),
+        (("Editor-Version", "copilot/4.0-rc.2"), sdk),
+    ):
+        base = await admission().accept(request(*hints, session, ("X-Extra-Client", "discard")))
+        assert base.headers == {
+            "Authorization": "Bearer synthetic",
+            **{name.lower(): value for name, value in hints},
+        }
+    for extra in (
+        (("Editor-Version", "unbounded/" + "x" * 256),),
+        (("Editor-Plugin-Version", "client/1 private"),),
+        (("Copilot-Integration-Id", "invalid,id"),),
+        (("X-GitHub-Api-Version", "bad"),),
+        (vs, vs),
         (vs, session, session),
     ):
         with pytest.raises(GatewayPolicyError):
@@ -303,11 +315,26 @@ async def test_ws_copilot_negotiation_requires_one_current_client(ws_upgrade, cl
     with pytest.raises(GatewayPolicyError):
         await admission().accept(request(vs))
     client_profiles["policyRevision"] = "a" * 64
-    first, second = client_profiles["clients"]
-    first["editorVersionPattern"] = second["editorVersionPattern"]
-    with pytest.raises(GatewayPolicyError):
-        await admission().accept(request(vs, session))
-    first["integrationIds"] = second["integrationIds"]
+    client_profiles["clients"] = []
+    assert (await admission().accept(request(vs, session))).headers == connection.headers
+    client_profiles["apiVersionPattern"] = "(?i)^2025-01-01$"
+    controls = {
+        "OpenAI-Beta": "responses_websockets=2026-02-23",
+        "openai-intent": "conversation-panel",
+        "x-initiator": "user",
+        "x-github-api-version": "2025-01-01",
+    }
+    upgrade = request(
+        *controls.items(),
+        ("X-Interaction-Type", "conversation-panel"),
+        ("X-Policy-Id", "nil"),
+        ("Copilot-Language-Server-Version", "1.2.3"),
+    )
+    assert (await admission().accept(upgrade)).headers == {
+        "Authorization": "Bearer synthetic",
+        **controls,
+    }
+    client_profiles["clients"] = [{"discardHeaders": ["x-api-key"]}]
     with pytest.raises(ValidationError):
         admission()
 

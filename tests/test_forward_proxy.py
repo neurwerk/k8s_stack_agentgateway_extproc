@@ -44,7 +44,7 @@ def connect(host=HOST, credential=ALICE, *, extra="", port=443, authority=None):
 
 
 @pytest.fixture
-async def setup(monkeypatch):
+async def setup(monkeypatch, request):
     state = SimpleNamespace(
         decisions=[], tunnels=[], mode="", validating=asyncio.Event(), release=asyncio.Event()
     )
@@ -108,7 +108,8 @@ async def setup(monkeypatch):
     ):
         monkeypatch.setattr(proxy, "_BRIDGE", str(bridge.make_url("/validate/proxy")))
         monkeypatch.setattr(proxy, "_TUNNEL_PORT", listener.sockets[0].getsockname()[1])
-        service = proxy.ForwardProxy(proxy.TunnelPolicy.model_validate(POLICY), pool)
+        policy = proxy.TunnelPolicy.model_validate(getattr(request, "param", POLICY))
+        service = proxy.ForwardProxy(policy, pool)
         async with await asyncio.start_server(service.accept, "127.0.0.1", 0) as edge:
             state.port = edge.sockets[0].getsockname()[1]
             yield state
@@ -201,6 +202,37 @@ async def test_preemptive_keys_are_bound_per_tunnel_and_sign_in_is_anonymous(set
             assert record["mode"] == "inspect" and record["credential_kind"] == "personal"
             assert record["principal_id"] == employee
             assert record["credential_id"] == f"key-{employee}"
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [POLICY | {"passthrough": [], "publicExcept": [HOST, "api.github.com", "blocked.example.org"]}],
+    indirect=True,
+)
+async def test_public_fallback_never_inherits_credentials_or_failed_inspection(setup, caplog):
+    caplog.set_level(logging.DEBUG, logger=proxy.__name__)
+    public = "new.example.org"
+    for host, status in [
+        (public, 200),
+        ("BLOCKED.example.org", 403),
+        ("api.github.com", 403),
+        ("denied.invalid", 403),
+        ("private.local", 403),
+        ("192.168.1.1", 400),
+        (HOST, 407),
+    ]:
+        async with session(setup) as (reader, writer):
+            writer.write(connect(host, WRONG))
+            assert (await reader.readuntil(b"\r\n\r\n")).startswith(f"HTTP/1.1 {status}".encode())
+    assert setup.decisions == [WRONG]
+    (wire,) = setup.tunnels
+    assert json.loads(wire.split("X-Neurwerk-Tunnel: ")[1]) == {
+        "host": public,
+        "mode": "passthrough",
+        "revision": POLICY["revision"],
+    }
+    assert "Proxy-Authorization" not in wire and WRONG not in wire + caplog.text
+    assert public not in caplog.text
 
 
 async def test_client_half_close_preserves_delayed_reply(setup):
@@ -300,6 +332,10 @@ async def test_denial_or_unavailability_never_acknowledges_connect(setup, mode, 
 def test_ambiguous_destinations_cannot_start():
     with pytest.raises(ValidationError):
         proxy.TunnelPolicy.model_validate(POLICY | {"passthrough": [HOST]})
+    with pytest.raises(ValidationError):
+        proxy.TunnelPolicy.model_validate(POLICY | {"publicExcept": [HOST]})
+    with pytest.raises(ValidationError):
+        proxy.TunnelPolicy.model_validate(POLICY | {"passthrough": [], "publicExcept": []})
 
 
 async def test_stale_tunnel_policy_cannot_become_ready(monkeypatch):
