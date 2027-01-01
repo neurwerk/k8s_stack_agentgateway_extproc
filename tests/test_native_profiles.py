@@ -42,6 +42,7 @@ from .conftest import (
     response_body,
     response_headers,
 )
+from .openai_fixtures import event_bytes
 from .openai_fixtures import stream_events as openai_stream_events
 from .test_fail_closed import FakeAioContext, StreamAbortedError
 from .test_reasoning import reasoning_engine as reasoning_engine
@@ -939,6 +940,82 @@ async def stream_part(handler, admission, frame, *, final=False):
     return reply.response_body.response.body_mutation.streamed_response.body if reply else b""
 
 
+async def test_subscription_responses_inspects_history_and_streams_before_completion(
+    reasoning_engine,
+):
+    client, state = reasoning_engine
+    turn = subscription_turn("responses")
+    admission, headers, payload = turn
+    admission["request_context"]["upstream_authority"] = "api.business.githubcopilot.com"
+    headers[":authority"] = "api.business.githubcopilot.com:443"
+    history = []
+    for index, role in enumerate(("system", "user", "assistant", "user")):
+        part = {"type": "input_text", "text": f"{index}: Jane Doe"}
+        if role == "assistant":
+            part.update(type="output_text", annotations=[])
+        history.append({"type": "message", "role": role, "content": [part]})
+    payload.update(
+        model="gpt-6-astra",
+        stream=True,
+        input=history,
+        reasoning={"effort": "medium", "summary": "auto"},
+        tool_choice="auto",
+        include=["reasoning.encrypted_content"],
+    )
+    handler, wire = await start_subscription(turn, client)
+    assert {f"{i}: Jane Doe" for i in range(4)} <= {s["text"] for s in state["segments"]}
+    masked = json.loads(json.dumps(payload).replace("Jane Doe", REVERSIBLE_TOKEN))
+    assert wire == masked | {"model": COPILOT_SUBSCRIPTION, "instructions": GUARD_INSTRUCTION}
+
+    *prefix, terminal = openai_stream_events("responses")
+    prefix[0]["response"]["model"] = terminal["response"]["model"] = payload["model"]
+    before = await stream_part(
+        handler, admission, b"".join(event_bytes("responses", e) for e in prefix)
+    )
+    decoder = SseDecoder()
+    events = [json.loads(e.data) for e in decoder.feed(before.decode())]
+    deltas = [e["delta"] for e in events if e["type"] == "response.output_text.delta"]
+    assert "".join(deltas).startswith("Jane Doe")
+    after = await stream_part(handler, admission, event_bytes("responses", terminal), final=True)
+    tail = [json.loads(e.data) for e in decoder.feed(after.decode(), final=True)]
+    deltas.extend(e["delta"] for e in tail if e["type"] == "response.output_text.delta")
+    assert tail[-1]["type"] == "response.completed"
+    assert tail[-1]["response"]["output"][0]["content"][0]["text"] == "".join(deltas)
+    assert REVERSIBLE_TOKEN.encode() not in before + after
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"reasoning": {"effort": "private", "summary": "auto"}},
+        {"reasoning": {"effort": "medium", "summary": "private"}},
+        {"reasoning": {"effort": "medium", "summary": "auto", "generate_summary": "private"}},
+        {"tool_choice": "required"},
+        {"tool_choice": {"type": "function", "name": "lookup"}},
+        {"tool_choice": "auto", "tools": [{"type": "function", "name": "lookup"}]},
+        {"previous_response_id": "unverified"},
+        *[
+            {"input": [{"role": role, "content": [{"type": kind, "text": "x", "annotations": a}]}]}
+            for role, kind, a in (
+                ("assistant", "output_text", ["private"]),
+                ("assistant", "output_text", None),
+                ("assistant", "input_text", []),
+                ("user", "output_text", []),
+            )
+        ],
+    ],
+)
+async def test_subscription_responses_rejects_unqualified_context_before_scan(
+    update, reasoning_engine
+):
+    client, state = reasoning_engine
+    turn = subscription_turn("responses")
+    turn[2].update(stream=True, **update)
+    with pytest.raises(GatewayPolicyError):
+        await start_subscription(turn, client)
+    assert not state["segments"]
+
+
 async def test_subscription_tool_round_trip_with_usage_and_delayed_release(native_engine):
     client, calls = native_engine
     turn = subscription_turn("chat")
@@ -1647,6 +1724,8 @@ async def test_copilot_text_conversations_preserve_wire_model_and_response(kind,
         {"tools": [{"type": "function", "name": "lookup"}]},
         {"input": [{"type": "function_call_output", "call_id": "c1", "output": "result"}]},
         {"input": [{"type": "reasoning", "summary": []}]},
+        {"reasoning": {"effort": "medium", "summary": "auto"}},
+        {"tool_choice": "auto"},
         {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "x"}]}]},
         {"metadata": {"source": "private"}},
     ],
@@ -2717,6 +2796,7 @@ async def test_copilot_socket_subscription_scan(case, native_engine, engine_repl
             {"messages": [{"role": "user", "content": "ok", "copilot_references": ["private"]}]},
         ),
         ("responses", {"input": "ok", "metadata": {"source": "private"}}),
+        ("responses", {"input": "ok", "tool_choice": "auto"}),
         (
             "responses",
             {
