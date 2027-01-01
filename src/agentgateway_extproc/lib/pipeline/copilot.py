@@ -94,8 +94,22 @@ def _inline_projection(payload: object, model: str) -> EngineChatRequest:
     )
 
 
+def _validate_text_controls(data: dict[str, Any]) -> None:
+    if (
+        data.get("store", False) is not False
+        or data.get("include", []) not in ([], ["reasoning.encrypted_content"])
+        or data.get("truncation", "disabled") not in ("auto", "disabled")
+        or (isinstance(text := data.get("text"), dict) and text.keys() != {"verbosity"})
+    ):
+        raise GatewayPolicyError("unsupported_feature")
+
+
 def parse_text_conversation(
-    payload: object, kind: Literal["chat", "responses"], *, replay_items: int = 0
+    payload: object,
+    kind: Literal["chat", "responses"],
+    *,
+    replay_items: int = 0,
+    subscription_http: bool = False,
 ) -> EngineChatRequest | EngineResponsesRequest:
     """Admit only the qualified Copilot text conversation on either transport."""
     # Limit existing OpenAI validators to text messages and scalar generation
@@ -107,18 +121,19 @@ def parse_text_conversation(
         if kind == "chat"
         else {"input", "instructions", "max_output_tokens", "include", "truncation", "text"}
     )
-    if (
-        not isinstance(payload, dict)
-        or payload.keys() - fields
-        or payload.get("store", False) is not False
-        or payload.get("tools", []) != []
-        or payload.get("include", []) not in ([], ["reasoning.encrypted_content"])
-        or payload.get("truncation", "disabled") not in ("auto", "disabled")
-        or (
-            isinstance(text_config := payload.get("text"), dict)
-            and text_config.keys() != {"verbosity"}
-        )
-    ):
+    if not isinstance(payload, dict) or payload.get("tools", []) != []:
+        raise GatewayPolicyError("unsupported_feature")
+    _validate_text_controls(payload)
+    subscription_responses = subscription_http and kind == "responses"
+    if subscription_responses:
+        fields.update(("reasoning", "tool_choice"))
+        # The shared schema also accepts free-form reasoning strings and named tools.
+        if payload.get("tool_choice", "auto") != "auto" or (
+            "reasoning" in payload
+            and payload["reasoning"] != {"effort": "medium", "summary": "auto"}
+        ):
+            raise GatewayPolicyError("unsupported_feature")
+    if payload.keys() - fields:
         raise GatewayPolicyError("unsupported_feature")
     messages = payload.get("messages" if kind == "chat" else "input")
     if not (kind == "responses" and isinstance(messages, str)):
@@ -127,14 +142,16 @@ def parse_text_conversation(
         # Only the new client delta needs the text-only wire restriction. The
         # verified prefix also contains provider phases and reasoning receipts.
         for message in messages[replay_items:]:
-            _validate_message(message, kind)
+            _validate_message(message, kind, allow_annotations=subscription_responses)
     request = parse_request(payload, kind=kind)
     if not isinstance(request, EngineChatRequest | EngineResponsesRequest):
         raise GatewayPolicyError("invalid_request")
     return request
 
 
-def _validate_message(message: object, kind: Literal["chat", "responses"]) -> None:
+def _validate_message(
+    message: object, kind: Literal["chat", "responses"], *, allow_annotations: bool
+) -> None:
     fields = {"role", "content", "type"} if kind == "responses" else {"role", "content"}
     if (
         not isinstance(message, dict)
@@ -147,17 +164,21 @@ def _validate_message(message: object, kind: Literal["chat", "responses"]) -> No
     if isinstance(content, str):
         return
     part_types = ("text",) if kind == "chat" else ("input_text", "output_text")
-    if (
-        not isinstance(content, list)
-        or not content
-        or any(
-            not isinstance(part, dict)
-            or set(part) != {"type", "text"}
-            or part["type"] not in part_types
-            for part in content
-        )
-    ):
+    if not isinstance(content, list) or not content:
         raise GatewayPolicyError("unsupported_feature")
+    for part in content:
+        if not isinstance(part, dict) or part.get("type") not in part_types:
+            raise GatewayPolicyError("unsupported_feature")
+        if set(part) == {"type", "text"}:
+            continue
+        if not (
+            allow_annotations
+            and message["role"] == "assistant"
+            and part["type"] == "output_text"
+            and set(part) == {"type", "text", "annotations"}
+            and part["annotations"] == []
+        ):
+            raise GatewayPolicyError("unsupported_feature")
 
 
 def parse_socket_conversation(
@@ -168,6 +189,7 @@ def parse_socket_conversation(
     # These are per-message client diagnostics, never authentication or HTTP headers.
     headers = data.pop("headers", {})
     task = data.pop("agent_task_id", "")
+    _validate_text_controls(data)
     if (
         not isinstance(headers, dict)
         or len(headers) > 32
@@ -180,10 +202,6 @@ def parse_socket_conversation(
         )
         or not isinstance(task, str)
         or len(task) > 256
-        or data.get("store", False) is not False
-        or data.get("include", []) not in ([], ["reasoning.encrypted_content"])
-        or data.get("truncation", "disabled") not in ("auto", "disabled")
-        or (isinstance(text := data.get("text"), dict) and text.keys() != {"verbosity"})
         or data.keys()
         - {
             "model",
@@ -250,6 +268,8 @@ def _parse(
     kind: ModelRequestKind,
     path: str,
     options: _Options,
+    *,
+    subscription: bool,
 ) -> EngineChatRequest | EngineResponsesRequest | AnthropicRequest:
     try:
         if kind == "completion":
@@ -263,7 +283,7 @@ def _parse(
         if kind == "chat":
             return _chat(payload, options)
         if kind == "responses":
-            return parse_text_conversation(payload, kind)
+            return parse_text_conversation(payload, kind, subscription_http=subscription)
     except (ValueError, TypeError):
         # Validation locations may contain caller-controlled keys.
         raise GatewayPolicyError("invalid_request") from None
@@ -463,7 +483,9 @@ async def process_copilot_request(
         else None,
         compatibility=model_compatibility(kind, context.resolved_model),
     )
-    request = _parse(payload, kind, handler.request_headers[":path"], options)
+    request = _parse(
+        payload, kind, handler.request_headers[":path"], options, subscription=subscription
+    )
     if (
         request.model != context.resolved_model
         or not context.pii_policy.enabled
