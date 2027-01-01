@@ -2059,6 +2059,179 @@ def business_events(handle, parent=None, *, reasoning=False):
     return events
 
 
+@pytest.fixture
+def business_sse(responses_tools):
+    admission, headers, _ = responses_tools
+    admission["request_context"]["upstream_authority"] = "api.business.githubcopilot.com"
+    headers[":authority"] = "api.business.githubcopilot.com:443"
+    return responses_tools
+
+
+@pytest.mark.parametrize("field", ["id", "image", "input_transformations"])
+async def test_business_sse_settings_are_subscription_only(field, business_sse, reasoning_engine):
+    created = openai_stream_events("responses")[0]
+    value = business_events("r" * 444)[0]["response"][field]
+    created["response"][field] = value
+    frame = event_bytes("responses", created)
+    ordinary = subscription_turn("responses")
+    ordinary[2]["stream"] = True
+    handler, _ = await start_subscription(ordinary, reasoning_engine[0])
+    with pytest.raises(ValidationError):
+        await stream_part(handler, ordinary[0], frame)
+
+    admission, headers = copilot_route("responses")
+    admission["request_context"]["upstream_authority"] = "api.business.githubcopilot.com"
+    headers[":authority"] = "api.business.githubcopilot.com:443"
+    handler = StreamHandler(reasoning_engine[0])
+    await handler.handle(header_request(headers, policy=admission))
+    payload = {"model": "provider-chat", "input": "Jane Doe", "stream": True, "store": False}
+    await handler.handle(body_request(encoded(payload), policy=admission))
+    await handler.handle(response_headers("text/event-stream", policy=admission))
+    with pytest.raises(ValidationError):
+        await stream_part(handler, admission, frame)
+
+    handler, _ = await start_subscription(business_sse, reasoning_engine[0])
+    result = await stream_part(handler, business_sse[0], frame)
+    (event,) = SseDecoder().feed(result.decode(), final=True)
+    response = json.loads(event.data)["response"]
+    if field == "id":
+        assert response["id"] == value
+    else:
+        assert field not in response
+
+
+def _business_sse_events():
+    events = business_events("resp_~+/:;=.-".ljust(444, "x"), reasoning=True)
+    for event in events:
+        del event["headers"]
+        for key in ("copilot_usage", "copilot_quota_snapshots", "copilot_annotations"):
+            event.pop(key, None)
+        if "item" in event:
+            event["item"]["id"] = event["item"]["id"].ljust(512, "x")
+        if "item_id" in event:
+            event["item_id"] = event["item_id"].ljust(512, "x")
+    for item in events[-1]["response"]["output"]:
+        item["id"] = item["id"].ljust(512, "x")
+    return events
+
+
+@pytest.mark.parametrize("known", [True, False])
+async def test_business_sse_streams_with_full_identity_and_terminal_usage(
+    known, business_sse, reasoning_engine
+):
+    handler, _ = await start_subscription(business_sse, reasoning_engine[0])
+    handler.response_notice_allowed = False
+    admission = business_sse[0]
+    *events, terminal = _business_sse_events()
+    if not known:
+        del terminal["response"]["usage"]
+    before = await stream_part(
+        handler, admission, b"".join(event_bytes("responses", e) for e in events)
+    )
+    decoder = SseDecoder()
+    batch = [json.loads(e.data) for e in decoder.feed(before.decode())]
+    text = "".join(e["delta"] for e in batch if e["type"] == "response.output_text.delta")
+    assert text == "Jane Doe"
+    assert not reasoning_engine[1]["receipts"]
+    assert not await stream_part(handler, admission, event_bytes("responses", terminal))
+    tail = await stream_part(handler, admission, b"", final=True)
+    batch.extend(json.loads(e.data) for e in decoder.feed(tail.decode(), final=True))
+    assert batch[-1]["type"] == "response.completed"
+    final = batch[-1]["response"]
+    assert final["output"][-1]["content"][0]["text"] == text
+    assert final["output"][0]["summary"][0]["text"] == "Summary Jane Doe"
+    assert final["id"] == events[0]["response"]["id"] == batch[-2]["response_id"]
+    assert final.get("usage") == terminal["response"].get("usage")
+    assert ("usage" in final) == known
+    assert REVERSIBLE_TOKEN.encode() not in before + tail
+    assert all(
+        not {"image", "input_transformations"}.intersection(e["response"])
+        for e in batch
+        if "response" in e
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"response": {"id": "a" * 1025}},
+        {"response": {"id": "a" * 443 + " "}},
+        {"response": {"image": {"context_compression": "other"}}},
+        {"response": {"input_transformations": ["uninspected"]}},
+        {"response": {"previous_response_id": "unverified"}},
+        {"headers": {}},
+        {"unqualified": {}},
+    ],
+)
+async def test_business_sse_rejects_unqualified_metadata(change, business_sse, reasoning_engine):
+    handler, _ = await start_subscription(business_sse, reasoning_engine[0])
+    first = _business_sse_events()[0]
+    first["response"].update(change.pop("response", {}))
+    with pytest.raises((InvalidReversalError, ValidationError)):
+        await stream_part(handler, business_sse[0], event_bytes("responses", first | change))
+
+
+@pytest.mark.parametrize("case", ["coordinate", "metadata", "terminal", "reasoning"])
+async def test_business_sse_checks_full_snapshots(case, business_sse, reasoning_engine):
+    handler, _ = await start_subscription(business_sse, reasoning_engine[0])
+    events = _business_sse_events()
+    if case == "coordinate":
+        event = next(e for e in events if e["type"] == "response.output_text.delta")
+        event["item_id"] = event["item_id"][:-1] + "y"
+    elif case == "metadata":
+        events[-2]["response_id"] = events[-2]["response_id"][:-1] + "y"
+    elif case == "terminal":
+        response = events[-1]["response"]
+        response["id"] = response["id"][:-1] + "y"
+    else:
+        events[-1]["response"]["output"][0]["encrypted_content"] = "opaque-responses-other"
+    with pytest.raises(InvalidReversalError):
+        await stream_part(
+            handler,
+            business_sse[0],
+            b"".join(event_bytes("responses", e) for e in events),
+            final=True,
+        )
+    assert not reasoning_engine[1]["receipts"]
+
+
+@pytest.mark.parametrize(
+    "case", ["arguments", "id", "coordinate", "total", "trailing", "truncated"]
+)
+async def test_business_sse_holds_calls_without_socket_exceptions(
+    case, business_sse, reasoning_engine
+):
+    handler, _ = await start_subscription(business_sse, reasoning_engine[0])
+    handler.response_notice_allowed = False
+    admission = business_sse[0]
+    events = _function_events(case, business_sse[2]["tools"][0])
+    events[0]["response"]["id"] = events[-1]["response"]["id"] = "r" * 444
+    if case == "arguments":
+        events[-5]["delta"], events[-4]["delta"], events[-3]["arguments"] = "{", "", "{"
+        events = events[:-2]
+    elif case == "id":
+        events[1]["item"]["id"] = "c" * 512
+        events = events[:2]
+    elif case == "coordinate":
+        events[2]["item_id"] = "c" * 512
+        events = events[:3]
+    elif case == "total":
+        events[-1]["response"]["usage"]["total_tokens"] += 1
+    before = await stream_part(
+        handler, admission, b"".join(event_bytes("responses", e) for e in events[:-1])
+    )
+    assert b"function_call" not in before and b"response.completed" not in before
+    last = b"" if case == "truncated" else event_bytes("responses", events[-1])
+    with pytest.raises((InvalidReversalError, ValueError)):
+        await stream_part(
+            handler,
+            admission,
+            last * (2 if case == "trailing" else 1),
+            final=case in {"total", "trailing", "truncated"},
+        )
+    assert not reasoning_engine[1]["receipts"]
+
+
 @pytest.mark.parametrize("size", [257, 1024])
 async def test_business_socket_preserves_full_handles_and_only_response_usage(native_engine, size):
     prepare = copilot_socket(native_engine[0], business=True)

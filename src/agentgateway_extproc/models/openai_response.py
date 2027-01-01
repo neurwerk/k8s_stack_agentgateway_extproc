@@ -11,11 +11,11 @@ from neurwerk_request_segments.models import (
 from neurwerk_request_segments.reasoning import ChatReasoning, ResponseReasoning, SummaryText
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, TypeAdapter, ValidationInfo
 
-type ResponsesSocket = Literal["standard", "copilot", "copilot_business"]
+type ResponsesProfile = Literal["standard", "copilot", "copilot_business"]
 
 
 def _provider_handle(value: str, info: ValidationInfo) -> str:
-    # Extended provider handles are confined to the Business WebSocket profile.
+    # Extended provider handles are confined to the Business subscription profile.
     if info.context == "copilot_business":
         if not re.fullmatch(r"[A-Za-z0-9._~+/:;=-]+", value):
             raise ValueError("invalid Copilot handle")  # noqa: TRY003
