@@ -940,8 +940,9 @@ async def stream_part(handler, admission, frame, *, final=False):
     return reply.response_body.response.body_mutation.streamed_response.body if reply else b""
 
 
+@pytest.mark.parametrize("advertise", [False, True])
 async def test_subscription_responses_inspects_history_and_streams_before_completion(
-    reasoning_engine,
+    advertise, lookup_tool, reasoning_engine
 ):
     client, state = reasoning_engine
     turn = subscription_turn("responses")
@@ -962,6 +963,8 @@ async def test_subscription_responses_inspects_history_and_streams_before_comple
         tool_choice="auto",
         include=["reasoning.encrypted_content"],
     )
+    if advertise:
+        payload["tools"] = [lookup_tool]
     handler, wire = await start_subscription(turn, client)
     assert {f"{i}: Jane Doe" for i in range(4)} <= {s["text"] for s in state["segments"]}
     masked = json.loads(json.dumps(payload).replace("Jane Doe", REVERSIBLE_TOKEN))
@@ -1014,6 +1017,235 @@ async def test_subscription_responses_rejects_unqualified_context_before_scan(
     with pytest.raises(GatewayPolicyError):
         await start_subscription(turn, client)
     assert not state["segments"]
+
+
+@pytest.fixture
+def responses_tools(lookup_tool):
+    turn = subscription_turn("responses")
+    lookup_tool.update(strict=True, description="Find Jane Doe")
+    lookup_tool["parameters"].update(additionalProperties=False)
+    lookup_tool["parameters"]["properties"]["person"]["description"] = "Example Jane Doe"
+    turn[2].update(
+        stream=True,
+        tools=[lookup_tool],
+        tool_choice="auto",
+        reasoning={"effort": "medium", "summary": "auto"},
+        input=[
+            {"role": "user", "content": "Ask Jane Doe"},
+            {
+                "type": "function_call",
+                "call_id": "prior",
+                "name": "lookup",
+                "arguments": '{"person":"Jane Doe"}',
+            },
+            {"type": "function_call_output", "call_id": "prior", "output": "Found Jane Doe"},
+        ],
+    )
+    return turn
+
+
+async def test_subscription_responses_function_history(responses_tools, reasoning_engine):
+    client, state = reasoning_engine
+    _, wire = await start_subscription(responses_tools, client)
+    assert {
+        "Ask Jane Doe",
+        "Jane Doe",
+        "Found Jane Doe",
+        "Find Jane Doe",
+        "Example Jane Doe",
+        "prior",
+        "lookup",
+        "person",
+    } <= {s["text"] for s in state["segments"]}
+    masked = json.loads(json.dumps(responses_tools[2]).replace("Jane Doe", REVERSIBLE_TOKEN))
+    assert wire == masked | {"model": COPILOT_SUBSCRIPTION, "instructions": GUARD_INSTRUCTION}
+
+
+@pytest.mark.parametrize("number", ["123456789012345678", "123.25"])
+async def test_subscription_responses_numeric_arguments(number, responses_tools, reasoning_engine):
+    client, state = reasoning_engine
+    payload = responses_tools[2]
+    parameters = payload["tools"][0]["parameters"]
+    parameters["required"] = ["count"]
+    parameters["properties"]["count"]["type"] = "number"
+    payload["input"][1]["arguments"] = ' \n {"count":' + number + "}"
+    _, wire = await start_subscription(responses_tools, client)
+    assert number in {s["text"] for s in state["segments"]}
+    assert number in wire["input"][1]["arguments"]
+
+
+@pytest.mark.parametrize("sibling", ["", ',"person":"unchanged"', ',"person":"Jane Doe"'])
+async def test_subscription_responses_rejects_lossy_numbers(
+    sibling, responses_tools, reasoning_engine
+):
+    client, state = reasoning_engine
+    payload = responses_tools[2]
+    parameters = payload["tools"][0]["parameters"]
+    parameters["required"] = ["count"]
+    parameters["properties"]["count"]["type"] = "number"
+    payload["input"][1]["arguments"] = '{"count":123456789012345678.0' + sibling + "}"
+    with pytest.raises(GatewayPolicyError):
+        await start_subscription(responses_tools, client)
+    assert not state["segments"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"stream": False},
+        {"tool_choice": "required"},
+        {"parallel_tool_calls": True},
+        {"headers": {}},
+        {"tools": [{"type": "web_search"}]},
+        {"input": [{"type": "reasoning", "encrypted_content": "opaque"}]},
+        {"input": [{"type": "function_call_output", "call_id": "prior", "output": "orphan"}]},
+        {"input": [{"type": "function_call", "call_id": "x", "name": "lookup", "arguments": "{}"}]},
+    ],
+)
+async def test_subscription_responses_rejects_unsafe_tools(
+    change, responses_tools, reasoning_engine
+):
+    client, state = reasoning_engine
+    responses_tools[2].update(change)
+    with pytest.raises(GatewayPolicyError):
+        await start_subscription(responses_tools, client)
+    assert not state["segments"]
+
+
+@pytest.mark.parametrize(
+    "index,change",
+    [
+        (1, {"id": "unverified"}),
+        (1, {"name": "retired"}),
+        (1, {"arguments": '{"person":"a","person":"b"}'}),
+        (1, {"arguments": {"person": "x"}}),
+        (2, {"status": "unverified"}),
+        (2, {"output": [{"type": "input_image"}]}),
+        (2, {"call_id": "unrelated"}),
+    ],
+)
+async def test_subscription_responses_rejects_invalid_pair(
+    index, change, responses_tools, reasoning_engine
+):
+    client, state = reasoning_engine
+    responses_tools[2]["input"][index].update(change)
+    with pytest.raises(GatewayPolicyError):
+        await start_subscription(responses_tools, client)
+    assert not state["segments"]
+
+
+async def test_subscription_responses_revalidates_masked_call(responses_tools, reasoning_engine):
+    client, state = reasoning_engine
+    responses_tools[2]["tools"][0]["parameters"]["properties"]["person"]["maxLength"] = 12
+    with pytest.raises(GatewayPolicyError):
+        await start_subscription(responses_tools, client)
+    assert state["segments"]
+
+
+@pytest.mark.parametrize("empty_terminal", [False, True])
+async def test_subscription_responses_releases_calls_at_eof(
+    empty_terminal, responses_tools, reasoning_engine
+):
+    handler, _ = await start_subscription(responses_tools, reasoning_engine[0])
+    handler.response_notice_allowed = False
+    admission = responses_tools[0]
+    events = openai_stream_events("responses", tools=True, empty_terminal=empty_terminal)
+    # Split an encoded escape in the middle; a literal fragment rewriter cannot restore it.
+    call = events[-2]["item"]
+    args = call["arguments"].replace("<", r"\u003c")
+    split = args.index(r"\u003c") + 3
+    events[-5]["delta"], events[-4]["delta"] = args[:split], args[split:]
+    events[-3]["arguments"] = call["arguments"] = args
+    if not empty_terminal:
+        events[-1]["response"]["output"][1]["arguments"] = args
+    before = await stream_part(
+        handler, admission, b"".join(event_bytes("responses", e) for e in events[:-1])
+    )
+    assert b"Jane Doe" in before and b"function_call" not in before
+    assert not await stream_part(handler, admission, event_bytes("responses", events[-1]))
+    released = await stream_part(handler, admission, b"", final=True)
+    frames = [json.loads(e.data) for e in SseDecoder().feed(released.decode(), final=True)]
+    assert frames[0]["item"]["type"] == "function_call"
+    assert frames[-1]["type"] == "response.completed"
+    restored = "".join(e["delta"] for e in frames if e["type"].endswith(".delta"))
+    assert restored == frames[-3]["arguments"] == frames[-2]["item"]["arguments"]
+    if not empty_terminal:
+        assert restored == frames[-1]["response"]["output"][1]["arguments"]
+    assert json.loads(restored) == {"person": "Jane Doe", "count": 1}
+    assert await handler.finish_response() is None
+
+
+def _function_events(case, tool):
+    events = openai_stream_events("responses", tools=True, tool_count=2)
+    # Start with a call so a notice or held text suffix cannot hide a premature release.
+    events[1:8] = []
+    terminal = events[-1]["response"]
+    terminal["output"].pop(0)
+    for sequence, event in enumerate(events):
+        event["sequence_number"] = sequence
+        if "output_index" in event:
+            event["output_index"] -= 1
+        if event.get("item", {}).get("id") == "call-1":
+            if case == "reflected":
+                event["item"]["name"] = "other"
+                terminal["output"][1]["name"] = "other"
+                terminal["tools"] = [tool | {"name": "other"}]
+            if case == "reused":
+                event["item"]["call_id"] = "prior"
+                terminal["output"][1]["call_id"] = "prior"
+    if case == "guard":
+        guard = GUARD_INSTRUCTION
+        args = json.dumps({"person": guard[:1] + guard + guard[1:]})
+        events[-5]["delta"], events[-4]["delta"] = args[:16], args[16:]
+        events[-3]["arguments"] = events[-2]["item"]["arguments"] = args
+        terminal["output"][1]["arguments"] = args
+    if case == "incomplete":
+        events[-1]["type"] = "response.incomplete"
+        terminal.update(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
+    return events
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "reflected",
+        "reused",
+        "masked",
+        "restored",
+        "guard",
+        "incomplete",
+        "trailing",
+        "truncated",
+        "cancel",
+    ],
+)
+async def test_subscription_responses_withholds_invalid_calls(
+    case, responses_tools, reasoning_engine
+):
+    admission, _, payload = responses_tools
+    if case != "reused":
+        payload["input"] = "Jane Doe"
+    tool = payload["tools"][0]
+    person = tool["parameters"]["properties"]["person"]
+    if case == "masked":
+        person["maxLength"] = 12
+    if case == "restored":
+        person["minLength"] = 12
+    if case == "guard":
+        person["minLength"] = 1
+    handler, _ = await start_subscription(responses_tools, reasoning_engine[0])
+    events = _function_events(case, tool)
+    before = await stream_part(
+        handler, admission, b"".join(event_bytes("responses", e) for e in events[:-1])
+    )
+    assert b"function_call" not in before
+    if case == "cancel":
+        handler.clear_sensitive_state()
+        assert handler.sse_processor is None and not handler.reversal_map
+        return
+    last = event_bytes("responses", events[-1]) if case != "truncated" else b""
+    with pytest.raises(InvalidReversalError):
+        await stream_part(handler, admission, last * (2 if case == "trailing" else 1), final=True)
 
 
 async def test_subscription_tool_round_trip_with_usage_and_delayed_release(native_engine):
@@ -2547,6 +2779,17 @@ def lookup_tool():
             "required": ["person"],
         },
     }
+
+
+async def test_copilot_socket_responses_rejects_reassembled_guard(native_engine, lookup_tool):
+    lookup_tool["parameters"]["properties"]["person"]["minLength"] = 1
+    operation = await copilot_socket(native_engine[0], business=True)(tools=[lookup_tool])
+    events = _function_events("guard", lookup_tool)
+    early = [reply for event in events[:-1] for reply in await operation.feed(event)]
+    assert [reply["type"] for reply in early] == ["response.created"]
+    with pytest.raises(InvalidReversalError):
+        await operation.feed(events[-1])
+    assert not operation.processor.terminal and not operation.processor.call_ids
 
 
 @pytest.mark.parametrize("instructions", [None, "  "])

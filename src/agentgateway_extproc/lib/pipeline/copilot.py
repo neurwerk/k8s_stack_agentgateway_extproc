@@ -104,27 +104,23 @@ def _validate_text_controls(data: dict[str, Any]) -> None:
         raise GatewayPolicyError("unsupported_feature")
 
 
-def parse_text_conversation(
-    payload: object,
-    kind: Literal["chat", "responses"],
-    *,
-    replay_items: int = 0,
-    subscription_http: bool = False,
-) -> EngineChatRequest | EngineResponsesRequest:
-    """Admit only the qualified Copilot text conversation on either transport."""
-    # Limit existing OpenAI validators to text messages and scalar generation
-    # controls. Optional metadata, tool schemas, history handles or opaque media
-    # could contain client context outside the message-text extraction paths.
+def _conversation_controls(
+    payload: dict[str, Any], kind: Literal["chat", "responses"], *, subscription_responses: bool
+) -> None:
+    _validate_text_controls(payload)
     fields = {"model", "stream", "stream_options", "temperature", "top_p", "store", "tools"}
     fields |= (
         {"messages", "max_tokens", "max_completion_tokens", "n"}
         if kind == "chat"
         else {"input", "instructions", "max_output_tokens", "include", "truncation", "text"}
     )
-    if not isinstance(payload, dict) or payload.get("tools", []) != []:
+    if payload.get("tools", []) != [] and (
+        not subscription_responses
+        or payload.get("stream") is not True
+        or payload.get("tool_choice") != "auto"
+        or not payload["tools"]
+    ):
         raise GatewayPolicyError("unsupported_feature")
-    _validate_text_controls(payload)
-    subscription_responses = subscription_http and kind == "responses"
     if subscription_responses:
         fields.update(("reasoning", "tool_choice"))
         # The shared schema also accepts free-form reasoning strings and named tools.
@@ -135,18 +131,47 @@ def parse_text_conversation(
             raise GatewayPolicyError("unsupported_feature")
     if payload.keys() - fields:
         raise GatewayPolicyError("unsupported_feature")
+
+
+def parse_text_conversation(
+    payload: object,
+    kind: Literal["chat", "responses"],
+    *,
+    replay_items: int = 0,
+    subscription_tools: FunctionTools | None = None,
+) -> EngineChatRequest | EngineResponsesRequest:
+    """Keep HTTP subscription functions separate from fixed-model text and socket replay."""
+    if not isinstance(payload, dict):
+        raise GatewayPolicyError("unsupported_feature")
+    subscription_responses = subscription_tools is not None and kind == "responses"
+    _conversation_controls(payload, kind, subscription_responses=subscription_responses)
     messages = payload.get("messages" if kind == "chat" else "input")
     if not (kind == "responses" and isinstance(messages, str)):
         if not isinstance(messages, list):
             raise GatewayPolicyError("invalid_request")
-        # Only the new client delta needs the text-only wire restriction. The
+        # Only the new client delta needs these wire restrictions. The
         # verified prefix also contains provider phases and reasoning receipts.
         for message in messages[replay_items:]:
+            if payload.get("tools") and _function_item(message):
+                continue
             _validate_message(message, kind, allow_annotations=subscription_responses)
     request = parse_request(payload, kind=kind)
     if not isinstance(request, EngineChatRequest | EngineResponsesRequest):
         raise GatewayPolicyError("invalid_request")
+    if subscription_tools is not None:
+        subscription_tools.validate(request)
     return request
+
+
+def _function_item(item: object) -> bool:
+    """The typed schema permits extra provider IDs and statuses; HTTP history does not."""
+    if not isinstance(item, dict):
+        return False
+    if item.get("type") == "function_call":
+        return item.keys() == {"type", "call_id", "name", "arguments"}
+    if item.get("type") == "function_call_output":
+        return item.keys() == {"type", "call_id", "output"}
+    return False
 
 
 def _validate_message(
@@ -268,8 +293,6 @@ def _parse(
     kind: ModelRequestKind,
     path: str,
     options: _Options,
-    *,
-    subscription: bool,
 ) -> EngineChatRequest | EngineResponsesRequest | AnthropicRequest:
     try:
         if kind == "completion":
@@ -283,7 +306,7 @@ def _parse(
         if kind == "chat":
             return _chat(payload, options)
         if kind == "responses":
-            return parse_text_conversation(payload, kind, subscription_http=subscription)
+            return parse_text_conversation(payload, kind, subscription_tools=options.tools)
     except (ValueError, TypeError):
         # Validation locations may contain caller-controlled keys.
         raise GatewayPolicyError("invalid_request") from None
@@ -479,13 +502,11 @@ async def process_copilot_request(
     subscription = context.destination_id == COPILOT_SUBSCRIPTION
     options = _Options(
         FunctionTools(handler.max_tool_calls_per_response)
-        if subscription and kind in {"chat", "anthropic"}
+        if subscription and kind in {"chat", "anthropic", "responses"}
         else None,
         compatibility=model_compatibility(kind, context.resolved_model),
     )
-    request = _parse(
-        payload, kind, handler.request_headers[":path"], options, subscription=subscription
-    )
+    request = _parse(payload, kind, handler.request_headers[":path"], options)
     if (
         request.model != context.resolved_model
         or not context.pii_policy.enabled
@@ -555,7 +576,7 @@ def _provider_body(
         handler.copilot_stream = CopilotCompletionStream(handler.reversal_map, data["n"])
         return data
     handler.guard_injected = True
-    if options.tools is not None and isinstance(request, AnthropicRequest | EngineChatRequest):
+    if options.tools is not None:
         options.tools.validate(request)
         handler.function_tools = options.tools
         handler.max_tool_calls_per_response = options.tools.limit
@@ -569,7 +590,7 @@ def _provider_body(
                 0 if options.diagnostic_id else min(1, handler.max_tool_calls_per_response)
             )
         handler.copilot_stream = CopilotDiagnosticStream(handler, request.model)
-    else:
+    elif not isinstance(request, EngineResponsesRequest) or options.tools is None:
         handler.max_tool_calls_per_response = 0
     data = inject_guard_instruction(request).model_dump(exclude_unset=True)
     for name, indexes in options.marks.items():
