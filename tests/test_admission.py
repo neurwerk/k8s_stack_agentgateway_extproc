@@ -260,6 +260,7 @@ async def test_websocket_restores_both_engine_aliases_on_a_clean_turn(
         websocket_handler(admission, engine_client), create | {"previous_response_id": "first"}
     )
     assert repeat.payload["input"] == fresh
+    assert repeat.payload["previous_response_id"] == "first"
     await websocket_events(repeat, "second", text=fresh)
     engine_reply.update(
         decision="pass",

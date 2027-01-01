@@ -1,19 +1,25 @@
 import asyncio
 import json
+import logging
 import time
 from contextlib import asynccontextmanager
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from aiohttp import WSMsgType
+from aiohttp._websocket.writer import WebSocketWriter
 
 from agentgateway_extproc.config.settings import Settings
 from agentgateway_extproc.controllers.websocket import _Session
+from agentgateway_extproc.lib import operation_events
 from agentgateway_extproc.lib.request_capture import _LIMIT, _body, capture_input
 from agentgateway_extproc.models.admission import metadata_from_request
 from agentgateway_extproc.models.exceptions import GatewayPolicyError
 
-from .conftest import header_request
+from .conftest import REVERSIBLE_TOKEN, header_request
+from .openai_fixtures import stream_events
 from .test_native_profiles import business_events, copilot_route, copilot_socket
+from .test_native_profiles import lookup_tool as lookup_tool
 from .test_reasoning import reasoning_engine as reasoning_engine
 
 
@@ -123,10 +129,83 @@ async def test_two_turn_references_and_withheld_provider_event(admission, captur
     assert parent not in str(other)
 
 
+async def test_cancelled_socket_drain_counts_one_unconfirmed_dispatch(reasoning_engine, caplog):
+    caplog.set_level(logging.INFO, logger=operation_events.__name__)
+    operation = await copilot_socket(reasoning_engine[0], business=True)()
+    handler = operation._handler
+    listener = Mock(settings=Settings(), admission=AsyncMock(), preferences=AsyncMock())
+    socket = _Session(listener, Mock())
+    socket.handler = handler
+    socket.connection = Mock(app_id=None, envelope=handler.admission, path="/responses")
+    socket.attempt = operation_events.SocketAttempt()
+    socket.state = Mock(prepare=AsyncMock(return_value=operation))
+    draining = asyncio.Event()
+    transport = Mock()
+    transport.is_closing.return_value = False
+
+    async def drain():
+        draining.set()
+        await asyncio.Future()
+
+    writer = WebSocketWriter(Mock(_paused=True, _drain_helper=drain), transport, limit=1)
+
+    async def send(text):
+        await writer.send_frame(text.encode(), WSMsgType.TEXT)
+
+    socket.provider = Mock(send_str=send)
+    async with socket.idle, asyncio.TaskGroup() as tasks:
+        dispatch = tasks.create_task(socket._dispatch("{}", handler, tasks))
+        await asyncio.wait_for(draining.wait(), 2)
+        transport.write.assert_called_once()
+        dispatch.cancel()
+    with patch("agentgateway_extproc.controllers.websocket.active_websocket_operations"):
+        socket._finish()
+        socket._finish()
+    (event,) = [
+        json.loads(r.message) for r in caplog.records if r.name == operation_events.__name__
+    ]
+    usage = event["studio_websocket"]
+    assert usage["provider_outcome"] == usage["validation"] == usage["delivery"] == "unknown"
+    assert usage["usage_evidence"] == "unavailable"
+    assert not any(key.endswith("_tokens") for key in usage)
+
+
+async def test_restored_terminal_must_fit_before_any_tool_is_released(
+    reasoning_engine, lookup_tool
+):
+    client, state = reasoning_engine
+    prepare = copilot_socket(client, business=True, notices=False)
+    operation = await prepare(tools=[lookup_tool])
+    handler = operation._handler
+    # Restoration expands both the early text and the held function arguments.
+    handler.reversal_map[REVERSIBLE_TOKEN] = "é" * 512
+    frames = [json.dumps(e) for e in stream_events("responses", reasoning=True, tools=True)]
+    handler.max_response_bytes = sum(len(frame.encode()) for frame in frames) + 4096
+    settings = Settings(max_response_bytes=handler.max_response_bytes)
+    socket = _Session(Mock(settings=settings), Mock())
+    socket.handler, socket.operation = handler, operation
+    socket.attempt = operation_events.SocketAttempt()
+    socket.client = Mock(send_str=AsyncMock())
+    async with socket.idle:
+        for frame in frames[:-1]:
+            await socket._process_event(frame)
+        written = socket.client.send_str.await_count
+        assert written and handler.max_response_bytes - handler.response_emitted_bytes > 1024
+        with pytest.raises(GatewayPolicyError):
+            await socket._process_event(frames[-1])
+    assert socket.client.send_str.await_count == written
+    assert not state["receipts"] and not state["values"]
+    result = {"type": "function_call_output", "call_id": "call-example", "output": "ok"}
+    with pytest.raises(GatewayPolicyError) as error:
+        await prepare(operation.processor.response_id, input=[result])
+    assert error.value.code == "invalid_request"
+
+
 @pytest.mark.parametrize("failure", ["receipt", "write"])
 async def test_failed_websocket_terminal_is_not_captured_as_written(
-    failure, capture_sink, reasoning_engine
+    failure, capture_sink, reasoning_engine, caplog
 ):
+    caplog.set_level(logging.INFO, logger=operation_events.__name__)
     client, state = reasoning_engine
     operation = await copilot_socket(client, business=True, notices=False)()
     session, records = capture_sink("copilot-responses")
@@ -140,6 +219,8 @@ async def test_failed_websocket_terminal_is_not_captured_as_written(
     )
     socket = _Session(Mock(settings=Settings()), Mock())
     socket.handler, socket.operation = handler, operation
+    socket.connection = Mock(app_id=None)
+    socket.attempt = operation_events.SocketAttempt()
     written = []
 
     async def write(text):
@@ -156,7 +237,21 @@ async def test_failed_websocket_terminal_is_not_captured_as_written(
             await socket._process_event(json.dumps(event))
         with pytest.raises(GatewayPolicyError if failure == "receipt" else ConnectionError):
             await socket._process_event(json.dumps(terminal))
-    handler.clear_sensitive_state()
+    with patch("agentgateway_extproc.controllers.websocket.active_websocket_operations"):
+        socket._finish()
+    (usage,) = [
+        json.loads(r.message)["studio_websocket"]
+        for r in caplog.records
+        if r.name == operation_events.__name__
+    ]
+    assert usage["provider_outcome"] == "completed" and usage["delivery"] == "partial"
+    assert "private-" not in str(usage) and "opaque-responses-state" not in str(usage)
+    if failure == "write":
+        assert usage["validation"] == "accepted" and usage["usage_evidence"] == "validated"
+        assert usage["total_tokens"] == 30
+    else:
+        assert usage["validation"] == "rejected" and usage["usage_evidence"] == "unavailable"
+        assert not any(key.endswith("_tokens") for key in usage)
     await asyncio.gather(*session.tasks)
     (row,) = records
     assert row["outcome"] == "withheld-or-interrupted"

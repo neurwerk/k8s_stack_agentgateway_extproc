@@ -604,7 +604,8 @@ async def test_incomplete_reasoning_never_authorizes_replay(admission, reasoning
             if not (event["type"] == "response.output_item.done" and event["output_index"] == 0)
         ]
     elif failure == "changed_snapshot":
-        events[-1]["response"]["output"][0]["encrypted_content"] += "changed"
+        item = events[-1]["response"]["output"][0]
+        item["encrypted_content"] = "x" + item["encrypted_content"][1:]
     elif failure.startswith("trailing_"):
         events.append(deepcopy(events[-1]))
     elif failure == "changed_identity":

@@ -25,7 +25,7 @@ from agentgateway_extproc.lib.pipeline.diagnostics import (
     policy_block_message,
     validation_rejection_message,
 )
-from agentgateway_extproc.lib.pipeline.function_tools import immutable_values
+from agentgateway_extproc.lib.pipeline.function_tools import FunctionTools, immutable_values
 from agentgateway_extproc.lib.pipeline.guard import inject_guard_instruction
 from agentgateway_extproc.lib.pipeline.mcp import (
     McpProtocolError,
@@ -155,6 +155,7 @@ async def inspect_websocket_request(
     inherited_sources: list[str],
     session_id: str,
     stream_id: str | None = None,
+    replay_items: int = 0,
 ) -> dict[str, object]:
     """Inspect one Responses operation after the socket has verified its envelope."""
     admission = handler.admission
@@ -180,6 +181,7 @@ async def inspect_websocket_request(
             session_id=session_id,
             inherited_sources=inherited_sources,
             stream_id=stream_id,
+            replay_items=replay_items,
         )
     except (
         EnginePolicyError,
@@ -206,6 +208,7 @@ async def _inspect_request(
     session_id: str | None = None,
     inherited_sources: list[str] | None = None,
     stream_id: str | None = None,
+    replay_items: int = 0,
 ) -> ext_proc_pb2.ProcessingResponse | dict[str, object]:
     """Apply shared inspection; only HTTP produces a request mutation."""
     policy = handler.destination_policy
@@ -215,6 +218,7 @@ async def _inspect_request(
     copilot = handler.admission is not None and is_copilot(handler.admission)
     projection: EngineResponseFunctionOutput | None = None
     protected: tuple[str, ...] = ()
+    initiator: str | None = None
     string_input = False
     converted = False
     image_locations: dict[tuple[int, int], str] = {}
@@ -281,11 +285,30 @@ async def _inspect_request(
                     raise GatewayPolicyError("unsupported_feature")
                 if kind == "responses" and isinstance(payload, dict) and payload.get("background"):
                     raise GatewayPolicyError("unsupported_feature")
-            if websocket and copilot:
-                from agentgateway_extproc.lib.pipeline.copilot import parse_text_conversation
+            if websocket and copilot and handler.admission is not None:
+                from agentgateway_extproc.lib.pipeline.copilot import (
+                    parse_socket_conversation,
+                    parse_text_conversation,
+                )
 
-                request = parse_text_conversation(payload, "responses")
-                handler.max_tool_calls_per_response = 0
+                if not isinstance(payload, dict) or not isinstance(
+                    model := payload.get("model"), str
+                ):
+                    raise GatewayPolicyError("invalid_request")
+                if handler.admission.resolve_model(model).destination_id == COPILOT_SUBSCRIPTION:
+                    if "initiator" in payload:
+                        initiator = payload.pop("initiator")
+                        if initiator not in ("user", "agent"):
+                            raise GatewayPolicyError("unsupported_feature")
+                    handler.function_tools = FunctionTools(
+                        handler.max_tool_calls_per_response, replay_items=replay_items
+                    )
+                    request = parse_socket_conversation(payload, handler.function_tools)
+                else:
+                    request = parse_text_conversation(
+                        payload, "responses", replay_items=replay_items
+                    )
+                    handler.max_tool_calls_per_response = 0
             else:
                 request = parse_request(
                     payload,
@@ -563,6 +586,8 @@ async def _inspect_request(
         if websocket and model_id == COPILOT_SUBSCRIPTION:
             # The subscription's wire model is client-supplied, just like the lane.
             controls = {"stream_id": stream_id} if stream_id is not None else {}
+            if initiator is not None:
+                controls["initiator"] = initiator
             protected = immutable_values(extract_request(request), controls)
         elif websocket and isinstance(request, EngineResponsesRequest):
             string_input = isinstance(request.input, str)
@@ -714,6 +739,10 @@ async def _inspect_request(
         validate_request_mutation(request, reply)
         if handler.restore_placeholders:
             validate_reversal(request, reply)
+        if websocket and handler.function_tools is not None:
+            # validate_request_mutation has already required the same request schema.
+            handler.function_tools.validate(cast(EngineResponsesRequest, reply.request))
+            handler.max_tool_calls_per_response = handler.function_tools.limit
         # Nonterminal replies also carry content classification in route_class.
         if handler.admission is not None and reply.decision == "reroute":
             if handler.request_context is None:
@@ -890,6 +919,8 @@ async def _inspect_request(
         except DocumentError as exc:
             return immediate_response(exc.status, json.dumps({"error": exc.message}))
     if websocket:
+        if initiator is not None:
+            serialized["initiator"] = initiator
         return _websocket_body(handler, serialized)
     mutated = json.dumps(
         serialized,

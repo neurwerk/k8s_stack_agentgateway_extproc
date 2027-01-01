@@ -14,18 +14,26 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, TypeAdapter, 
 type ResponsesSocket = Literal["standard", "copilot", "copilot_business"]
 
 
-def _response_id(value: str, info: ValidationInfo) -> str:
-    # Only the response handle, never an item, tool, model or other identifier.
+def _provider_handle(value: str, info: ValidationInfo) -> str:
+    # Extended provider handles are confined to the Business WebSocket profile.
     if info.context == "copilot_business":
         if not re.fullmatch(r"[A-Za-z0-9._~+/:;=-]+", value):
-            raise ValueError("invalid Copilot response ID")  # noqa: TRY003
+            raise ValueError("invalid Copilot handle")  # noqa: TRY003
     elif len(value) > 256:
-        raise ValueError("response ID too long")  # noqa: TRY003
+        raise ValueError("provider handle too long")  # noqa: TRY003
     return value
 
 
 type Identifier = Annotated[str, Field(min_length=1, max_length=256)]
-type ResponseId = Annotated[str, Field(min_length=1, max_length=1024), AfterValidator(_response_id)]
+type ResponseId = Annotated[
+    str, Field(min_length=1, max_length=1024), AfterValidator(_provider_handle)
+]
+# Business uses fixed-width handles for assistant messages and reasoning. Function
+# identities and their argument coordinates still use the ordinary Identifier.
+type OutputHandle = (
+    Identifier
+    | Annotated[str, Field(min_length=512, max_length=512), AfterValidator(_provider_handle)]
+)
 type Count = Annotated[int, Field(ge=0)]
 type OutputIndex = Annotated[int, Field(ge=0, le=255)]
 type ChoiceIndex = Annotated[int, Field(ge=0, le=15)]
@@ -185,7 +193,7 @@ class OutputMessage(ResponseModel):
     """A native Responses assistant message."""
 
     type: Literal["message"]
-    id: Identifier
+    id: OutputHandle
     role: Literal["assistant"]
     status: ItemStatus
     phase: ResponseMessagePhase | None = None
@@ -206,7 +214,7 @@ class OutputFunction(ResponseModel):
 class OutputReasoning(ResponseReasoning):
     """A response-side reasoning item has an identity for stream integrity."""
 
-    id: Identifier
+    id: OutputHandle
 
 
 type OutputItem = Annotated[
@@ -422,8 +430,9 @@ class ItemCoordinate(ResponseEvent):
 
 
 class PartCoordinate(ItemCoordinate):
-    """Coordinate a text or refusal part."""
+    """Coordinate a message or reasoning content part."""
 
+    item_id: OutputHandle
     content_index: Annotated[int, Field(ge=0, le=63)]
 
 
@@ -476,6 +485,7 @@ class ArgumentsDoneEvent(ItemCoordinate):
 class SummaryCoordinate(ItemCoordinate):
     """Coordinate a reasoning summary with its open output item."""
 
+    item_id: OutputHandle
     summary_index: Annotated[int, Field(ge=0, le=63)]
 
 

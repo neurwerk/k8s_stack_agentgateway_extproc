@@ -1,4 +1,4 @@
-"""Bounded client-function contract shared by inspected Chat and Messages."""
+"""Bounded client-function contract shared by inspected Chat, Responses and Messages."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from neurwerk_request_segments.native import AnthropicRequest, AnthropicToolResu
 
 from agentgateway_extproc.lib.json_limits import strict_json_loads
 from agentgateway_extproc.lib.pipeline.copilot_tools import MAX_ARGUMENT_CHARS
-from agentgateway_extproc.models.engine import EngineChatRequest
+from agentgateway_extproc.models.engine import EngineChatRequest, EngineResponsesRequest
 from agentgateway_extproc.models.exceptions import GatewayPolicyError, InvalidReversalError
 
 if TYPE_CHECKING:
@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_MAX_HISTORY_CALLS = 128
 _UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _TYPES = {
     "string": (str,),
@@ -43,6 +44,16 @@ def _require(condition: bool) -> None:
         raise GatewayPolicyError("unsupported_feature")
 
 
+def _inspection_shape(extracted: ExtractedRequest) -> dict[str, object]:
+    shape = extracted.control_shape()
+    if extracted.protocol_kind == "responses" and isinstance(items := shape.get("input"), list):
+        for item in items:
+            if item.get("type") == "reasoning":
+                # Opaque provider state is verified by receipt, never sent to the scanner.
+                item.pop("encrypted_content", None)
+    return shape
+
+
 def immutable_values(extracted: ExtractedRequest, controls: dict[str, Any]) -> tuple[str, ...]:
     """Inspect structural keys and values left after the shared extractor removed editable text."""
     values: set[str] = set()
@@ -62,7 +73,7 @@ def immutable_values(extracted: ExtractedRequest, controls: dict[str, Any]) -> t
             values.add(value if isinstance(value, str) else json.dumps(value))
         _require(len(values) <= 2048)
 
-    visit(extracted.control_shape())
+    visit(_inspection_shape(extracted))
     visit(controls)
     return tuple(sorted(values))
 
@@ -190,6 +201,7 @@ class FunctionTools:
     history: set[str] = field(default_factory=set)
     selected: str | None = None
     required: bool = False
+    replay_items: int = 0
 
     def _register(self, name: str, schema: object) -> None:
         _require(bool(_NAME.fullmatch(name)) and name not in self.definitions)
@@ -197,25 +209,69 @@ class FunctionTools:
         _require(node.kinds == ("object",))
         self.definitions[name] = node
 
-    def _call(self, pending: set[str], call_id: str, name: str, value: object) -> None:
+    def _call(
+        self, pending: set[str], call_id: str, name: str, value: object, *, replay: bool = False
+    ) -> None:
         _require(
-            len(self.history) < 128 and call_id not in self.history and bool(_ID.fullmatch(call_id))
+            len(self.history) < _MAX_HISTORY_CALLS
+            and call_id not in self.history
+            and bool(_ID.fullmatch(call_id))
         )
-        _require(name in self.definitions and self.definitions[name].accepts(value))
+        # Committed calls already passed their own turn's schema on both sides
+        # of restoration. Retired definitions must not authorize new invocations.
+        if replay:
+            _require(isinstance(value, dict))
+        else:
+            _require(name in self.definitions and self.definitions[name].accepts(value))
         self.history.add(call_id)
         pending.add(call_id)
 
-    def validate(self, request: EngineChatRequest | AnthropicRequest) -> None:
+    def validate(
+        self, request: EngineChatRequest | EngineResponsesRequest | AnthropicRequest
+    ) -> None:
         """Qualify the request before inspection and again after content reconstruction."""
         self.history.clear()
         self.definitions.clear()
         if isinstance(request, EngineChatRequest):
             self._chat(request)
+        elif isinstance(request, EngineResponsesRequest):
+            self._responses(request)
         else:
             self._messages(request)
         if not self.definitions:
             self.limit = 0
         _require(not self.required or self.limit > 0)
+
+    def _responses(self, request: EngineResponsesRequest) -> None:
+        for tool in request.tools or []:
+            self._register(tool.name, tool.parameters)
+        _require(request.tool_choice in (None, "auto", "required", "none"))
+        self.required = request.tool_choice == "required"
+        if request.tool_choice == "none":
+            self.limit = 0
+        elif (request.model_extra or {}).get("parallel_tool_calls") is False:
+            self.limit = min(1, self.limit)
+        pending: set[str] = set()
+        for index, item in enumerate(request.input if isinstance(request.input, list) else ()):
+            if item.type == "function_call":
+                args = item.arguments
+                if not isinstance(args, str) or len(args) > MAX_ARGUMENT_CHARS:
+                    raise GatewayPolicyError("unsupported_feature")
+                self._call(
+                    pending,
+                    item.call_id,
+                    item.name,
+                    strict_json_loads(args),
+                    replay=index < self.replay_items,
+                )
+            elif item.type == "function_call_output":
+                _require(item.call_id in pending and isinstance(item.output, str))
+                pending.remove(item.call_id)
+            elif item.type == "message":
+                # A verified provider turn can contain commentary after its calls.
+                _require(not pending or (index < self.replay_items and item.role == "assistant"))
+        _require(not pending)
+        self.limit = min(self.limit, _MAX_HISTORY_CALLS - len(self.history))
 
     def _chat(self, request: EngineChatRequest) -> None:
         for tool in request.tools or []:

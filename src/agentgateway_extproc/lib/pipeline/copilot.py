@@ -95,7 +95,7 @@ def _inline_projection(payload: object, model: str) -> EngineChatRequest:
 
 
 def parse_text_conversation(
-    payload: object, kind: Literal["chat", "responses"]
+    payload: object, kind: Literal["chat", "responses"], *, replay_items: int = 0
 ) -> EngineChatRequest | EngineResponsesRequest:
     """Admit only the qualified Copilot text conversation on either transport."""
     # Limit existing OpenAI validators to text messages and scalar generation
@@ -124,7 +124,9 @@ def parse_text_conversation(
     if not (kind == "responses" and isinstance(messages, str)):
         if not isinstance(messages, list):
             raise GatewayPolicyError("invalid_request")
-        for message in messages:
+        # Only the new client delta needs the text-only wire restriction. The
+        # verified prefix also contains provider phases and reasoning receipts.
+        for message in messages[replay_items:]:
             _validate_message(message, kind)
     request = parse_request(payload, kind=kind)
     if not isinstance(request, EngineChatRequest | EngineResponsesRequest):
@@ -156,6 +158,70 @@ def _validate_message(message: object, kind: Literal["chat", "responses"]) -> No
         )
     ):
         raise GatewayPolicyError("unsupported_feature")
+
+
+def parse_socket_conversation(
+    payload: dict[str, Any], tools: FunctionTools
+) -> EngineResponsesRequest:
+    """Project a subscription create into the shared Responses inspection contract."""
+    data = payload.copy()
+    # These are per-message client diagnostics, never authentication or HTTP headers.
+    headers = data.pop("headers", {})
+    task = data.pop("agent_task_id", "")
+    if (
+        not isinstance(headers, dict)
+        or len(headers) > 32
+        or any(
+            not re.fullmatch(r"[a-zA-Z0-9-]{1,64}", key)
+            or not isinstance(value, str)
+            or len(value) > 512
+            or not value.isprintable()
+            for key, value in headers.items()
+        )
+        or not isinstance(task, str)
+        or len(task) > 256
+        or data.get("store", False) is not False
+        or data.get("include", []) not in ([], ["reasoning.encrypted_content"])
+        or data.get("truncation", "disabled") not in ("auto", "disabled")
+        or (isinstance(text := data.get("text"), dict) and text.keys() != {"verbosity"})
+        or data.keys()
+        - {
+            "model",
+            "input",
+            "instructions",
+            "temperature",
+            "top_p",
+            "max_output_tokens",
+            "store",
+            "include",
+            "truncation",
+            "text",
+            "reasoning",
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+        }
+    ):
+        raise GatewayPolicyError("unsupported_feature")
+    items = data.get("input")
+    for item in items if isinstance(items, list) else ():
+        if not isinstance(item, dict):
+            raise GatewayPolicyError("invalid_request")
+        if item.get("type", "message") != "message":
+            continue
+        parts = item.get("content")
+        for part in parts if isinstance(parts, list) else ():
+            if not isinstance(part, dict) or part.get("type") not in ("input_text", "output_text"):
+                raise GatewayPolicyError("unsupported_feature")
+            if "prompt_cache_breakpoint" in part and (
+                item.get("role") != "system"
+                or part.get("type") != "input_text"
+                or part.pop("prompt_cache_breakpoint") != {"mode": "explicit"}
+            ):
+                raise GatewayPolicyError("unsupported_feature")
+    request = EngineResponsesRequest.model_validate(data)
+    tools.validate(request)
+    return request
 
 
 @dataclass
