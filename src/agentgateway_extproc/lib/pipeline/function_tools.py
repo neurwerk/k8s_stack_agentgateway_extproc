@@ -261,7 +261,9 @@ class FunctionTools:
                     pending,
                     item.call_id,
                     item.name,
-                    strict_json_loads(args),
+                    # The extractor can forward unchanged argument strings verbatim.
+                    # Require the same numeric spelling that immutable_values inspects.
+                    strict_json_loads(args, canonical_numbers=True),
                     replay=index < self.replay_items,
                 )
             elif item.type == "function_call_output":

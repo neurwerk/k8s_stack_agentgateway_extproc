@@ -1061,13 +1061,32 @@ async def test_subscription_responses_function_history(responses_tools, reasonin
     assert wire == masked | {"model": COPILOT_SUBSCRIPTION, "instructions": GUARD_INSTRUCTION}
 
 
-async def test_subscription_responses_numeric_arguments(responses_tools, reasoning_engine):
+@pytest.mark.parametrize("number", ["123456789012345678", "123.25"])
+async def test_subscription_responses_numeric_arguments(number, responses_tools, reasoning_engine):
     client, state = reasoning_engine
     payload = responses_tools[2]
-    payload["tools"][0]["parameters"]["required"] = ["count"]
-    payload["input"][1]["arguments"] = ' \n {"count":987654321}'
-    await start_subscription(responses_tools, client)
-    assert "987654321" in {s["text"] for s in state["segments"]}
+    parameters = payload["tools"][0]["parameters"]
+    parameters["required"] = ["count"]
+    parameters["properties"]["count"]["type"] = "number"
+    payload["input"][1]["arguments"] = ' \n {"count":' + number + "}"
+    _, wire = await start_subscription(responses_tools, client)
+    assert number in {s["text"] for s in state["segments"]}
+    assert number in wire["input"][1]["arguments"]
+
+
+@pytest.mark.parametrize("sibling", ["", ',"person":"unchanged"', ',"person":"Jane Doe"'])
+async def test_subscription_responses_rejects_lossy_numbers(
+    sibling, responses_tools, reasoning_engine
+):
+    client, state = reasoning_engine
+    payload = responses_tools[2]
+    parameters = payload["tools"][0]["parameters"]
+    parameters["required"] = ["count"]
+    parameters["properties"]["count"]["type"] = "number"
+    payload["input"][1]["arguments"] = '{"count":123456789012345678.0' + sibling + "}"
+    with pytest.raises(GatewayPolicyError):
+        await start_subscription(responses_tools, client)
+    assert not state["segments"]
 
 
 @pytest.mark.parametrize(
@@ -1174,6 +1193,12 @@ def _function_events(case, tool):
             if case == "reused":
                 event["item"]["call_id"] = "prior"
                 terminal["output"][1]["call_id"] = "prior"
+    if case == "guard":
+        guard = GUARD_INSTRUCTION
+        args = json.dumps({"person": guard[:1] + guard + guard[1:]})
+        events[-5]["delta"], events[-4]["delta"] = args[:16], args[16:]
+        events[-3]["arguments"] = events[-2]["item"]["arguments"] = args
+        terminal["output"][1]["arguments"] = args
     if case == "incomplete":
         events[-1]["type"] = "response.incomplete"
         terminal.update(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
@@ -1182,7 +1207,17 @@ def _function_events(case, tool):
 
 @pytest.mark.parametrize(
     "case",
-    ["reflected", "reused", "masked", "restored", "incomplete", "trailing", "truncated", "cancel"],
+    [
+        "reflected",
+        "reused",
+        "masked",
+        "restored",
+        "guard",
+        "incomplete",
+        "trailing",
+        "truncated",
+        "cancel",
+    ],
 )
 async def test_subscription_responses_withholds_invalid_calls(
     case, responses_tools, reasoning_engine
@@ -1196,6 +1231,8 @@ async def test_subscription_responses_withholds_invalid_calls(
         person["maxLength"] = 12
     if case == "restored":
         person["minLength"] = 12
+    if case == "guard":
+        person["minLength"] = 1
     handler, _ = await start_subscription(responses_tools, reasoning_engine[0])
     events = _function_events(case, tool)
     before = await stream_part(
@@ -2742,6 +2779,17 @@ def lookup_tool():
             "required": ["person"],
         },
     }
+
+
+async def test_copilot_socket_responses_rejects_reassembled_guard(native_engine, lookup_tool):
+    lookup_tool["parameters"]["properties"]["person"]["minLength"] = 1
+    operation = await copilot_socket(native_engine[0], business=True)(tools=[lookup_tool])
+    events = _function_events("guard", lookup_tool)
+    early = [reply for event in events[:-1] for reply in await operation.feed(event)]
+    assert [reply["type"] for reply in early] == ["response.created"]
+    with pytest.raises(InvalidReversalError):
+        await operation.feed(events[-1])
+    assert not operation.processor.terminal and not operation.processor.call_ids
 
 
 @pytest.mark.parametrize("instructions", [None, "  "])

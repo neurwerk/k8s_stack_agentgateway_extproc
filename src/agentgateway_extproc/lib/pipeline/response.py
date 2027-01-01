@@ -19,7 +19,11 @@ from agentgateway_extproc.lib.notice.report import face_status_visible, render_r
 from agentgateway_extproc.lib.pipeline.copilot_suggestions import is_nes_route
 from agentgateway_extproc.lib.pipeline.copilot_tools import MAX_ARGUMENT_CHARS
 from agentgateway_extproc.lib.pipeline.function_tools import restored_input
-from agentgateway_extproc.lib.pipeline.guard import GuardStreamStripper, strip_guard_instruction
+from agentgateway_extproc.lib.pipeline.guard import (
+    GUARD_INSTRUCTION,
+    GuardStreamStripper,
+    strip_guard_instruction,
+)
 from agentgateway_extproc.lib.pipeline.mcp import (
     McpSseResponseProcessor,
     process_mcp_json_response,
@@ -284,7 +288,8 @@ def _is_nested_json_field(
     path: tuple[str | int, ...],
 ) -> bool:
     if key == "arguments" and _is_function_arguments_path(handler, container, path):
-        return True
+        # _restore_calls has already checked and encoded the final semantic object.
+        return handler.response_api_kind != "responses" or handler.function_tools is None
     if not handler.response_structured_json or key != "text":
         return False
     return container.get("type") in {"output_text", "response.output_text.done"}
@@ -697,9 +702,13 @@ class _ResponseStream:
                 if len(item["arguments"]) > MAX_ARGUMENT_CHARS:
                     raise InvalidReversalError("invalid function arguments")
                 schema = tools.response(item["call_id"], item["name"])
-                encoded = restored_input(
-                    self._handler, schema, strict_json_loads(item["arguments"])
-                )
+                try:
+                    value = strict_json_loads(item["arguments"], canonical_numbers=True)
+                except ValueError:
+                    raise InvalidReversalError("invalid function arguments") from None
+                encoded = restored_input(self._handler, schema, value)
+                if GUARD_INSTRUCTION in encoded or RESERVED_PLACEHOLDER_PREFIX_RE.search(encoded):
+                    raise InvalidReversalError("unsafe restored arguments")
                 index = event["output_index"]
                 arguments[index] = item["arguments"] = encoded
                 if output:
@@ -851,7 +860,11 @@ class _ResponseStream:
             self._transform_stream_string(
                 payload, "delta", f"responses:{item_id}:{output_index}:{content_index}:refusal"
             )
-        elif event_type == "response.function_call_arguments.delta" and isinstance(item_id, str):
+        elif (
+            event_type == "response.function_call_arguments.delta"
+            and isinstance(item_id, str)
+            and self._handler.function_tools is None
+        ):
             self._transform_stream_string(
                 payload,
                 "delta",

@@ -16,7 +16,7 @@ MAX_JSON_TOKENS = 200_000
 _TOKENS = re.compile(r'"(?:[^"\\]++|\\.)*+"|[{}\[\]]|[^ \t\r\n{}\[\]",:]+|[ \t\r\n,:]++')
 
 
-def strict_json_loads(value: str | bytes) -> Any:  # noqa: ANN401
+def strict_json_loads(value: str | bytes, *, canonical_numbers: bool = False) -> Any:  # noqa: ANN401
     """Reject duplicate names, non-finite numbers and excessive JSON structure."""
 
     def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -34,12 +34,20 @@ def strict_json_loads(value: str | bytes) -> Any:  # noqa: ANN401
         parsed = float(value)
         if not math.isfinite(parsed):
             raise ValueError("JSON contains a non-finite number")  # noqa: TRY003
+        if canonical_numbers and repr(parsed) != value:
+            raise ValueError("noncanonical JSON number")  # noqa: TRY003
         return parsed
+
+    def canonical_int(value: str) -> int:
+        if value == "-0":
+            raise ValueError("noncanonical JSON integer")  # noqa: TRY003
+        return int(value)
 
     return json.loads(
         bounded_json_text(value),
         object_pairs_hook=unique_object,
         parse_constant=reject_constant,
+        parse_int=canonical_int if canonical_numbers else int,
         parse_float=finite_float,
     )
 
