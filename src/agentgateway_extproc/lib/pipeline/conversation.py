@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from agentgateway_extproc.lib.masking.reversal import placeholder_entity_prefixes
+from agentgateway_extproc.lib.pipeline.function_tools import FunctionTools, immutable_values
 from agentgateway_extproc.lib.pipeline.guard import GUARD_INSTRUCTION
 from agentgateway_extproc.lib.pipeline.profiles import is_copilot, model_profile
 from agentgateway_extproc.lib.pipeline.reasoning import reasoning_scope
@@ -18,7 +19,11 @@ from agentgateway_extproc.lib.pipeline.request import inspect_websocket_request
 from agentgateway_extproc.lib.pipeline.response import WebSocketResponseProcessor
 from agentgateway_extproc.lib.request_segments import extract_request
 from agentgateway_extproc.models.engine import EngineResponsesRequest
-from agentgateway_extproc.models.exceptions import GatewayPolicyError, InvalidEngineReplyError
+from agentgateway_extproc.models.exceptions import (
+    EnginePolicyError,
+    GatewayPolicyError,
+    InvalidEngineReplyError,
+)
 from agentgateway_extproc.models.types import REVERSIBLE_CANDIDATE_RE
 
 if TYPE_CHECKING:
@@ -91,8 +96,9 @@ def _items(value: object) -> list[dict[str, Any]]:
     return value
 
 
-def _encode_history(data: dict[str, object]) -> bytes:
-    return json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+def encode_frame(data: dict[str, object]) -> str:
+    """Use the same compact JSON for wire frames and replay budgets."""
+    return json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
 def _replay(content: dict[str, object], parent: _Parent | None, *, generate: bool) -> int:
@@ -132,7 +138,10 @@ def _replay(content: dict[str, object], parent: _Parent | None, *, generate: boo
         for key in ("instructions", "tools", "parallel_tool_calls", "tool_choice"):
             if key in restored:
                 content.setdefault(key, restored[key])
-    if len(incoming) > _MAX_HISTORY_ITEMS or len(_encode_history(content)) > _MAX_HISTORY_BYTES:
+    if (
+        len(incoming) > _MAX_HISTORY_ITEMS
+        or len(encode_frame(content).encode()) > _MAX_HISTORY_BYTES
+    ):
         raise GatewayPolicyError("invalid_request")
     return prefix
 
@@ -178,8 +187,25 @@ def _snapshot_history(
         for key in ("tools", "parallel_tool_calls", "tool_choice"):
             if key in payload:
                 snapshot[key] = payload[key]
-    data = _encode_history(snapshot)
+    data = encode_frame(snapshot).encode()
     return data if len(data) <= _MAX_HISTORY_BYTES else None
+
+
+def _check_result_capacity(
+    parent: _Parent, model: object, pending: frozenset[str], max_request_bytes: int
+) -> None:
+    """Reserve one minimal result per call against the restored replay's actual limits."""
+    results = [{"type": "function_call_output", "call_id": key, "output": ""} for key in pending]
+    try:
+        content: dict[str, object] = {"model": model, "input": results}
+        prefix = _replay(content, parent, generate=True)
+        if len(encode_frame(content).encode()) > max_request_bytes:
+            raise InvalidEngineReplyError
+        request = EngineResponsesRequest.model_validate(content)
+        FunctionTools(limit=0, replay_items=prefix).validate(request)
+        immutable_values(extract_request(request), {})
+    except (GatewayPolicyError, EnginePolicyError, ValueError) as exc:
+        raise InvalidEngineReplyError from exc
 
 
 def _validate_history(items: object, parent: _Parent | None) -> frozenset[str]:
@@ -385,13 +411,13 @@ class ResponseOperation:
             self._remember_output(event)
         output = self.processor.feed(event, closed_items=self._turn_output)
         self._check_identifiers(event)
-        if self.processor.outcome == "completed":
-            await self._complete()
-        elif not self._replay and self.processor.outcome in ("failed", "error"):
-            self._forget_missing_parent(event)
         if self.stream_id is not None:
             for item in output:
                 item["stream_id"] = self.stream_id
+        if self.processor.outcome == "completed":
+            await self._complete(output)
+        elif not self._replay and self.processor.outcome in ("failed", "error"):
+            self._forget_missing_parent(event)
         return output
 
     def _remember_output(self, event: dict[str, object]) -> None:
@@ -422,13 +448,19 @@ class ResponseOperation:
         ):
             self._state._parents.pop(previous, None)
 
-    async def _complete(self) -> None:
+    async def _complete(self, output: list[dict[str, object]]) -> None:
+        # A restored terminal batch must fit in full before issuing receipts,
+        # committing its parent or allowing the client to act on any call.
+        remaining = self._handler.max_response_bytes - self._handler.response_emitted_bytes
+        for item in output:
+            remaining -= len(encode_frame(item).encode())
+            if remaining < 0:
+                raise GatewayPolicyError("invalid_request")
         response_id = self.processor.response_id
         snapshot = self._snapshot
         pending = frozenset(self.processor.call_ids)
         if not response_id or len(snapshot.calls) + len(pending) > _MAX_CALLS:
             raise InvalidEngineReplyError
-        await self._handler.record_reasoning()
         if self._replay:
             history = _snapshot_history(self.payload, self._turn_output, generate=self.generate)
             if history is None:
@@ -436,8 +468,14 @@ class ResponseOperation:
                 if pending:
                     # Do not publish a function call whose result cannot be correlated.
                     raise InvalidEngineReplyError
+                await self._handler.record_reasoning()
                 return
             snapshot = replace(snapshot, history=history, expires=time.monotonic() + _HISTORY_TTL)
+            if pending:
+                _check_result_capacity(
+                    snapshot, self.payload["model"], pending, self._handler.max_request_bytes
+                )
+        await self._handler.record_reasoning()
         self._state._commit(
             response_id,
             replace(snapshot, calls=snapshot.calls | pending, pending=pending),

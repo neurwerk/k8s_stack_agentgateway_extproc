@@ -2535,6 +2535,92 @@ async def test_copilot_replay_cannot_restore_retired_alias(reasoning_engine, loo
             assert "call-example" not in str(await child.feed(event))
 
 
+async def test_copilot_rejected_tool_turn_issues_no_receipts(
+    reasoning_engine, lookup_tool, monkeypatch
+):
+    client, state = reasoning_engine
+    prepare = copilot_socket(client, business=True)
+    op = await prepare(tools=[lookup_tool])
+    monkeypatch.setattr(conversation, "_MAX_HISTORY_ITEMS", 3)
+    *events, terminal = openai_stream_events("responses", reasoning=True, tools=True)
+    for event in events:
+        assert "call-example" not in str(await op.feed(event))
+    with pytest.raises(InvalidEngineReplyError):
+        await op.feed(terminal)
+    assert not state["receipts"] and not state["values"]
+    thought = {"type": "reasoning", "summary": [], "encrypted_content": "opaque-responses-state"}
+    with pytest.raises(GatewayPolicyError) as error:
+        await prepare(input=[thought, {"role": "user", "content": "Next"}])
+    assert error.value.code == "unverified_reasoning"
+
+
+async def test_copilot_only_replayed_assistant_can_follow_a_pending_call(
+    native_engine, lookup_tool
+):
+    client, scans = native_engine
+    prepare = copilot_socket(client, business=True)
+    op = await prepare(tools=[lookup_tool])
+    start, *items, end = openai_stream_events("responses", tools=True)
+    for item in items:
+        item["output_index"] = 1 - item["output_index"]
+    items.sort(key=lambda item: item["output_index"])
+    end["response"]["output"].reverse()
+    for index, event in enumerate([start, *items, end]):
+        await op.feed(dict(event, sequence_number=index))
+    result = {"type": "function_call_output", "call_id": "call-example", "output": "Jane Doe"}
+    parent = op.processor.response_id
+    with pytest.raises(GatewayPolicyError):
+        await prepare(parent, input=[{"role": "assistant", "content": "extra"}, result])
+    follow = await prepare(parent, input=[result])
+    assert [item["type"] for item in follow.payload["input"][-3:]] == [
+        "function_call",
+        "message",
+        "function_call_output",
+    ]
+    assert len(scans) == 2 and follow.payload["input"][-1]["output"] == REVERSIBLE_TOKEN
+    assert "Jane Doe" not in str(follow.payload)
+
+
+@pytest.mark.parametrize(("slots", "values"), [(5, 1), (6, 1), (6, 1025)])
+async def test_copilot_reserves_a_result_per_parallel_call(
+    native_engine, lookup_tool, monkeypatch, slots, values
+):
+    monkeypatch.setattr(conversation, "_MAX_HISTORY_ITEMS", slots)
+    prepare = copilot_socket(native_engine[0], business=True)
+    lookup_tool["parameters"]["properties"]["count"] = {
+        "type": "array",
+        "items": {"type": "integer"},
+    }
+    op = await prepare(tools=[lookup_tool])
+    *events, end = openai_stream_events("responses", tools=True, tool_count=2)
+    # Each call fits alone. The result turn must also fit both calls together.
+    for i, call in enumerate(end["response"]["output"][1:]):
+        numbers = list(range(i * values, (i + 1) * values))
+        args = json.dumps({"person": REVERSIBLE_TOKEN, "count": numbers})
+        call["arguments"] = args
+        fragments = iter((args[:16], args[16:]))
+        for event in events:
+            if event.get("item_id") == call["id"]:
+                if event["type"].endswith(".delta"):
+                    event["delta"] = next(fragments)
+                else:
+                    event["arguments"] = args
+            if event["type"] == "response.output_item.done" and event["item"]["id"] == call["id"]:
+                event["item"]["arguments"] = args
+    for event in events:
+        assert "function_call" not in str(await op.feed(event))
+    if slots == 5 or values == 1025:
+        with pytest.raises(InvalidEngineReplyError):
+            await op.feed(end)
+        return
+    await op.feed(end)
+    results = [
+        {"type": "function_call_output", "call_id": f"call-{i}", "output": "ok"} for i in range(2)
+    ]
+    child = await prepare(op.processor.response_id, input=results)
+    assert child.payload["input"][-2:] == results
+
+
 @pytest.mark.parametrize("count", [127, 128])
 async def test_copilot_socket_reserves_room_for_results(native_engine, lookup_tool, count):
     prepare = copilot_socket(native_engine[0], business=True)

@@ -20,7 +20,11 @@ from agentgateway_extproc.lib.http import create_mtls_context, create_session
 from agentgateway_extproc.lib.json_limits import strict_json_loads
 from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
 from agentgateway_extproc.lib.operation_events import SocketAttempt
-from agentgateway_extproc.lib.pipeline.conversation import ConversationState, ResponseOperation
+from agentgateway_extproc.lib.pipeline.conversation import (
+    ConversationState,
+    ResponseOperation,
+    encode_frame,
+)
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
 from agentgateway_extproc.lib.request_capture import capture_input
 from agentgateway_extproc.lib.websocket_admission import WebSocketAdmission
@@ -45,7 +49,7 @@ def _decode(text: str) -> dict[str, object]:
 
 
 def _encode(value: dict[str, object], limit: int) -> str:
-    text = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    text = encode_frame(value)
     if len(text.encode()) > limit:
         raise GatewayPolicyError("invalid_request")
     return text
@@ -292,6 +296,7 @@ class _Session:
                 self.provider = await self.listener.pool.ws_connect(
                     origin + path,
                     headers=connection.headers,
+                    compress=0,
                     max_msg_size=self.settings.max_response_bytes + 1,
                 )
             tasks.create_task(self._read_provider(self.provider))
@@ -301,7 +306,13 @@ class _Session:
         self._refresh_idle()
         async with asyncio.timeout(self.settings.websocket.idle_seconds), self._sending:
             handler.progress("provider_create", "attempted")
-            await self.provider.send_str(approved)
+            try:
+                await self.provider.send_str(approved)
+            except asyncio.CancelledError:
+                # With compression off, aiohttp first yields at drain, after writing.
+                # Preserve the dispatch, but infer neither provider success nor usage.
+                self.operation = operation
+                raise
             self.operation = operation
             handler.progress("provider_create", "written")
 

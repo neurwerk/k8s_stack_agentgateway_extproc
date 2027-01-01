@@ -268,7 +268,8 @@ class FunctionTools:
                 _require(item.call_id in pending and isinstance(item.output, str))
                 pending.remove(item.call_id)
             elif item.type == "message":
-                _require(not pending)
+                # A verified provider turn can contain commentary after its calls.
+                _require(not pending or (index < self.replay_items and item.role == "assistant"))
         _require(not pending)
         self.limit = min(self.limit, _MAX_HISTORY_CALLS - len(self.history))
 
