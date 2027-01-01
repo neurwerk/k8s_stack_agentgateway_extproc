@@ -419,6 +419,15 @@ class NativeSseProcessor:
             raise InvalidReversalError
         kind = event.event
         if kind.startswith("content_block_"):
+            # Only the exact direct caller denotes an ordinary client tool.
+            # Other callers must fail strict native validation.
+            if (
+                kind == "content_block_start"
+                and isinstance(block := raw.get("content_block"), dict)
+                and block.get("type") == "tool_use"
+                and block.get("caller") == {"type": "direct"}
+            ):
+                del block["caller"]
             return self._copilot_block(kind, raw)
         if self.thinking and kind != "ping":
             raise InvalidReversalError

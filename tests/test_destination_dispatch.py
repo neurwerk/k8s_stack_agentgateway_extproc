@@ -8,8 +8,10 @@ import json
 import logging
 import time
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+from uuid import UUID
 
 import pytest
 from aiohttp import ClientConnectionError, ClientSession, WSMsgType, web
@@ -22,6 +24,7 @@ from agentgateway_extproc.config.settings import MEBIBYTE, Settings, WebSocketSe
 from agentgateway_extproc.controllers.grpc_servicer import ExtProcServicer
 from agentgateway_extproc.controllers.websocket import WebSocketListener
 from agentgateway_extproc.gen import ext_proc_pb2
+from agentgateway_extproc.lib import operation_events
 from agentgateway_extproc.lib.docling import DoclingClient
 from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
 from agentgateway_extproc.lib.pipeline.conversation import ConversationState
@@ -60,6 +63,7 @@ from .conftest import (
     response_body,
     response_headers,
 )
+from .openai_fixtures import stream_events
 from .test_mcp_modern import modern_headers, modern_request
 
 
@@ -374,6 +378,66 @@ async def test_ws_copilot_origin_and_explicit_grants(ws_upgrade):
         await admission.accept(request())
 
 
+_STREAM_CASES = {"turns", "disconnect", "cancel", "failed", "incomplete", "bad_total"}
+
+
+async def _reply_to_create(socket, case, events):
+    if case not in _STREAM_CASES:
+        if case == "key_reuse_revoked":
+            events.append("revoked")
+        event = '{"type":"error","sequence_number":0,"message":"private-provider-error"}'
+        await socket.send_str(event.ljust(1024 + (case == "response_over")))
+        return
+    turn = events.count("message")
+    start, *_, end = stream_events("responses", empty_terminal=True)
+    start["response"].update(id=f"private-{turn}", usage={"total_tokens": 999})
+    await socket.send_json(start)
+    if case in {"disconnect", "cancel"}:
+        return
+    response = end["response"]
+    response["id"] = start["response"]["id"]
+    usage = response["usage"]
+    usage["input_tokens_details"].update(cached_tokens=7, cache_write_tokens=3)
+    usage["output_tokens_details"]["reasoning_tokens"] = 4
+    if turn == 3:
+        response["usage"] = None
+    elif case == "bad_total":
+        usage["total_tokens"] += 1
+    elif case in {"failed", "incomplete"}:
+        end["type"] = f"response.{case}"
+        response["status"] = case
+        if case == "failed":
+            response["error"] = {"code": "processing_error", "message": "private-provider-error"}
+        else:
+            response["incomplete_details"] = {"reason": "max_output_tokens"}
+    await socket.send_json(end)
+
+
+async def _exercise_turns(socket, create, case, key_allowed):
+    if case not in _STREAM_CASES:
+        await socket.send_str(create.ljust(5 * MEBIBYTE if case == "exact" else 1024))
+        accepted = key_allowed or case == "exact"
+        expected = "server_error" if accepted else "operation_rejected"
+        assert (await socket.receive_json())["error"]["code"] == expected
+        if key_allowed:
+            await socket.send_str(create)
+            expected = "operation_rejected" if case == "key_reuse_revoked" else expected
+            assert (await socket.receive_json())["error"]["code"] == expected
+        return
+    for generate in [False, True, True] if case == "turns" else [True]:
+        await socket.send_json(json.loads(create) | {"generate": generate})
+        assert (await socket.receive_json())["type"] == "response.created"
+        if case == "disconnect":
+            await socket.close()
+            return
+        if case == "cancel":
+            await socket.send_json({"type": "response.cancel"})
+            assert (await socket.receive_json())["error"]["code"] == "operation_rejected"
+        else:
+            outcome = case if case in {"failed", "incomplete"} else "completed"
+            assert (await socket.receive_json())["type"] == f"response.{outcome}"
+
+
 def _ws_gateway(case, handoff, file, events):
     if case.startswith("key_"):
         _key_handoff(handoff)
@@ -422,10 +486,7 @@ def _ws_gateway(case, handoff, file, events):
         async for message in socket:
             events.append("message")
             assert message.json()["model"] == "provider-chat"
-            if case == "key_reuse_revoked":
-                events.append("revoked")
-            event = '{"type":"error","sequence_number":0,"message":"private-provider-error"}'
-            await socket.send_str(event.ljust(1024 + (case == "response_over")))
+            await _reply_to_create(socket, case, events)
         return socket
 
     app = web.Application()
@@ -435,6 +496,64 @@ def _ws_gateway(case, handoff, file, events):
 
 
 _TWO_KEY_CREATES = ["refresh", "upgrade", "refresh", "message", "refresh", "message"]
+
+
+def _check_accounting(case, events, handoff, caplog):
+    lines = [r.message for r in caplog.records if r.name == operation_events.__name__]
+    for private in (
+        "Jane Doe",
+        "private-",
+        "Bearer",
+        "permissions",
+        "msg_synthetic",
+        "upstream_authority",
+        handoff.get("key_proof") or "key_proof",
+    ):
+        assert private not in "".join(lines)
+    records = [json.loads(line) for line in lines]
+    rows = [r["studio_websocket"] for r in records if r["event"] == "websocket_operation"]
+    expected = 2 if case == "turns" else events.count("message")
+    assert len(rows) == len({row["id"] for row in rows}) == expected
+    context = handoff["request_context"]
+    for row in rows:
+        key = UUID(row["id"])
+        assert key.version == 4 and str(key) == row["id"]
+        assert f"request_id={key} " in caplog.text
+        assert datetime.fromisoformat(row["occurred_at"]).tzinfo == UTC
+        assert type(row["duration_ms"]) is int and row["duration_ms"] >= 0
+        dims = row["dimensions"]
+        assert dims["transport"] == "websocket" and dims["principal_id"] == context["principal_id"]
+        assert dims.get("app_id") == handoff["app_id"]
+        assert dims.get("credential_id") == context["credential_id"]
+        assert dims.get("credential_kind") == context["credential_kind"]
+        assert dims["destination_id"] == "example-chat"
+        assert dims["model"] == dims["resolved_model"] == "provider-chat"
+        if case.endswith(".githubcopilot.com"):
+            assert dims["billing_classification"] == "subscription"
+    if case in _STREAM_CASES:
+        _check_stream_evidence(case, rows)
+
+
+def _check_stream_evidence(case, rows):
+    interrupted = case in {"disconnect", "cancel"}
+    for index, row in enumerate(rows):
+        assert row["delivery"] == ("partial" if interrupted else "written")
+        assert row["validation"] == ("unknown" if interrupted else "accepted")
+        outcome = case if case in {"failed", "incomplete"} else "completed"
+        assert row["provider_outcome"] == ("unknown" if interrupted else outcome)
+        counters = {name: value for name, value in row.items() if name.endswith("_tokens")}
+        if interrupted or index or case == "bad_total":
+            assert row["usage_evidence"] == "unavailable" and not counters
+        else:
+            assert row["usage_evidence"] == "validated"
+            assert counters == {
+                "input_tokens": 20,
+                "output_tokens": 10,
+                "total_tokens": 30,
+                "cache_read_tokens": 7,
+                "cache_write_tokens": 3,
+                "reasoning_tokens": 4,
+            }
 
 
 async def _check_capture(case, capture, records, handoff):
@@ -458,6 +577,8 @@ async def _check_capture(case, capture, records, handoff):
     [
         ("changed", []),
         ("exact", ["upgrade", "message"]),
+        ("turns", ["upgrade", "message", "message", "message"]),
+        *((case, ["upgrade", "message"]) for case in sorted(_STREAM_CASES - {"turns"})),
         ("request_over", []),
         ("upload_over", []),
         ("response_over", ["upgrade", "message"]),
@@ -509,7 +630,7 @@ async def test_ws_listener_dispatch_boundary(
             request_capture_id=capture.scope.session if copilot else "",
             max_request_bytes=64 * MEBIBYTE if case in {"exact", "upload_over"} else 1024,
             grpc_max_receive_message_bytes=65 * MEBIBYTE,
-            max_response_bytes=1024,
+            max_response_bytes=16_384 if case in _STREAM_CASES else 1024,
             websocket=WebSocketSettings(
                 enabled=True,
                 port=unused_tcp_port,
@@ -553,19 +674,13 @@ async def test_ws_listener_dispatch_boundary(
                     reply = await socket.receive()
                     assert reply.type == WSMsgType.CLOSE and reply.data == 1009
                 else:
-                    await socket.send_str(create.ljust(5 * MEBIBYTE if case == "exact" else 1024))
-                    accepted = key_allowed or case == "exact"
-                    expected = "server_error" if accepted else "operation_rejected"
-                    assert (await socket.receive_json())["error"]["code"] == expected
-                    if key_allowed:
-                        await socket.send_str(create)
-                        expected = "operation_rejected" if case == "key_reuse_revoked" else expected
-                        assert (await socket.receive_json())["error"]["code"] == expected
+                    await _exercise_turns(socket, create, case, key_allowed)
         finally:
             await listener.close()
     if case == "changed":
         assert file.read_text().endswith("\n")
     assert events == expected_events
+    _check_accounting(case, events, handoff, caplog)
     await _check_capture(case, capture, records, handoff)
     if expected_events == _TWO_KEY_CREATES:
         assert "stage=client_create outcome=reused" in caplog.text
@@ -574,6 +689,11 @@ async def test_ws_listener_dispatch_boundary(
         assert len(terminals) == 2
         assert all("outcome=error" in msg and "input_tokens=unknown" in msg for msg in terminals)
         assert caplog.text.count("stage=client_event outcome=written") == 2
+        diagnostics = "".join(
+            r.message for r in caplog.records if r.name != operation_events.__name__
+        )
+        assert handoff["request_context"]["principal_id"] not in diagnostics
+        assert "synthetic-key" not in diagnostics
         assert all(
             value not in caplog.text
             for value in (
@@ -581,8 +701,6 @@ async def test_ws_listener_dispatch_boundary(
                 "private-provider-error",
                 headers["Authorization"],
                 handoff["key_proof"],
-                handoff["request_context"]["principal_id"],
-                "synthetic-key",
             )
         )
 

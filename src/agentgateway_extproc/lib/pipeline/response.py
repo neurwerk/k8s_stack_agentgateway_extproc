@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Any
 
 from neurwerk_request_segments import extract_request, parse_request
@@ -16,6 +17,8 @@ from agentgateway_extproc.lib.masking.reversal import PlaceholderStreamRewriter
 from agentgateway_extproc.lib.notice.inject import WARNING_STATUS, render_notice
 from agentgateway_extproc.lib.notice.report import face_status_visible, render_report, row_visible
 from agentgateway_extproc.lib.pipeline.copilot_suggestions import is_nes_route
+from agentgateway_extproc.lib.pipeline.copilot_tools import MAX_ARGUMENT_CHARS
+from agentgateway_extproc.lib.pipeline.function_tools import restored_input
 from agentgateway_extproc.lib.pipeline.guard import GuardStreamStripper, strip_guard_instruction
 from agentgateway_extproc.lib.pipeline.mcp import (
     McpSseResponseProcessor,
@@ -35,6 +38,7 @@ from agentgateway_extproc.models.exceptions import InvalidReversalError
 from agentgateway_extproc.models.types import RESERVED_PLACEHOLDER_PREFIX_RE
 
 if TYPE_CHECKING:
+    from agentgateway_extproc.lib.pipeline.function_tools import FunctionTools
     from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
     from agentgateway_extproc.models.openai_response import ResponsesSocket
 
@@ -1278,10 +1282,46 @@ def _discard_business_metadata(payload: dict[str, object]) -> None:
         raise InvalidReversalError("unsupported Copilot response setting")
 
 
+def _use_closed_reasoning(
+    payload: dict[str, object], closed_items: dict[int, dict[str, Any]]
+) -> None:
+    """Business can re-encrypt an already closed reasoning item at completion."""
+    response = payload.get("response")
+    if payload.get("type") != "response.completed" or not isinstance(response, dict):
+        return
+    output = response.get("output")
+    if not isinstance(output, list):
+        return
+    for index, item in enumerate(output):
+        closed = closed_items.get(index)
+        if not closed or closed["type"] != "reasoning" or len(closed["id"]) != 512:
+            continue
+        if not isinstance(item, dict):
+            raise InvalidReversalError("invalid reasoning snapshot")
+        original = closed.get("encrypted_content")
+        repeated = item.get("encrypted_content")
+        if original == repeated:
+            continue
+        # Both copies count towards the stream byte limit. Only the opaque string
+        # may rotate. Never forward, receipt or replay the replacement.
+        if (
+            not isinstance(original, str)
+            or not isinstance(repeated, str)
+            or len(original) != len(repeated)
+            or not re.fullmatch(r"[A-Za-z0-9._+/=-]+", original)
+            or not re.fullmatch(r"[A-Za-z0-9._+/=-]+", repeated)
+            or {**item, "encrypted_content": original} != closed
+        ):
+            raise InvalidReversalError("reasoning snapshot disagrees")
+        item["encrypted_content"] = original
+
+
 class WebSocketResponseProcessor(_ResponseStream):
     """Process one Responses operation, finishing on its validated terminal event."""
 
-    def __init__(self, handler: StreamHandler, *, previous_response_id: str | None) -> None:
+    def __init__(
+        self, handler: StreamHandler, *, previous_response_id: str | None, generate: bool = True
+    ) -> None:
         """Use only the verified parent supplied by the operation owner."""
         super().__init__(handler)
         if handler.response_api_kind != "responses":
@@ -1290,6 +1330,7 @@ class WebSocketResponseProcessor(_ResponseStream):
             "responses", max_tool_calls=handler.max_tool_calls_per_response
         )
         self._previous_response_id = previous_response_id
+        self._generate = generate
         self._socket_profile = _socket_profile(handler)
         self._pending: list[dict[str, Any]] = []
         self.outcome: str | None = None
@@ -1306,12 +1347,19 @@ class WebSocketResponseProcessor(_ResponseStream):
         """Expose the validated start identity for early duplicate checks."""
         return self._validator.identity[0] if self._validator.identity else None
 
-    def feed(self, payload: dict[str, object]) -> list[dict[str, object]]:
+    def feed(
+        self,
+        payload: dict[str, object],
+        *,
+        closed_items: dict[int, dict[str, Any]] | None = None,
+    ) -> list[dict[str, object]]:
         """Consume one decoded provider event without transport framing."""
         try:
             business = self._socket_profile == "copilot_business"
             if business:
                 _discard_business_metadata(payload)
+                if closed_items:
+                    _use_closed_reasoning(payload, closed_items)
             sanitized = self._validator.accept_websocket(
                 payload,
                 previous_response_id=self._previous_response_id,
@@ -1394,8 +1442,43 @@ class WebSocketResponseProcessor(_ResponseStream):
                 for part in item.get(field) or []:
                     part["text"] = _reverse_complete(self._handler, part["text"])
 
+    def _restore_calls(self, tools: FunctionTools) -> None:
+        """Restore each validated JSON object once, including escaped and split aliases."""
+        output = self._pending[-1]["response"]["output"]
+        arguments: dict[int, str] = {}
+        # The validator matched each snapshot to its fragments. Walk backwards so
+        # only the last delta per call carries the complete restored arguments.
+        for event in reversed(self._pending):
+            kind = event["type"]
+            if kind == "response.output_item.done" and event["item"]["type"] == "function_call":
+                item = event["item"]
+                if len(item["arguments"]) > MAX_ARGUMENT_CHARS:
+                    raise InvalidReversalError("invalid function arguments")
+                schema = tools.response(item["call_id"], item["name"])
+                encoded = restored_input(
+                    self._handler, schema, strict_json_loads(item["arguments"])
+                )
+                index = event["output_index"]
+                arguments[index] = item["arguments"] = encoded
+                if output:
+                    output[index]["arguments"] = encoded
+            elif kind == "response.function_call_arguments.done":
+                event["arguments"] = arguments[event["output_index"]]
+            elif kind == "response.function_call_arguments.delta":
+                event["delta"] = arguments.pop(event["output_index"], "")
+
     def _finish_responses(self) -> list[dict[str, object]]:
         pending: list[dict[str, Any]] = []
+        tools = self._handler.function_tools
+        if tools and self._validator.call_ids:
+            self._restore_calls(tools)
+        elif (
+            tools
+            and tools.required
+            and self._generate
+            and self._responses_terminal_type == "response.completed"
+        ):
+            raise InvalidReversalError("missing required function call")
         for event in self._pending:
             if (tail := self._restore_event(event)) is not None:
                 pending.append(tail)

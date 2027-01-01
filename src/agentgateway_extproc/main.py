@@ -21,6 +21,7 @@ from agentgateway_extproc.lib.docling import DoclingClient
 from agentgateway_extproc.lib.engine.client import EngineClient
 from agentgateway_extproc.lib.image_inspection import ImageInspectionClient
 from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
+from agentgateway_extproc.lib.operation_events import configure_events
 from agentgateway_extproc.lib.request_capture import capture_session
 
 
@@ -53,6 +54,7 @@ async def _run(settings: Settings) -> None:
         server = create_grpc_server(settings, client, docling, preferences)
         listener = None
         if settings.websocket.enabled:
+            configure_events()
             listener = WebSocketListener(settings, client, docling, preferences)
             clients.push_async_callback(listener.close)
             await listener.start()

@@ -9,7 +9,6 @@ import re
 from contextlib import suppress
 from functools import partial
 from typing import cast, override
-from uuid import uuid4
 
 import aiohttp
 from aiohttp import web
@@ -20,6 +19,7 @@ from agentgateway_extproc.lib.engine.client import EngineClient
 from agentgateway_extproc.lib.http import create_mtls_context, create_session
 from agentgateway_extproc.lib.json_limits import strict_json_loads
 from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
+from agentgateway_extproc.lib.operation_events import SocketAttempt
 from agentgateway_extproc.lib.pipeline.conversation import ConversationState, ResponseOperation
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
 from agentgateway_extproc.lib.request_capture import capture_input
@@ -179,6 +179,7 @@ class _Session:
         self.state = ConversationState()
         self.handler: StreamHandler | None = None
         self.operation: ResponseOperation | None = None
+        self._sending = asyncio.Lock()
         self.idle = asyncio.timeout(self.settings.websocket.idle_seconds)
 
     async def run(self, request: web.Request) -> web.StreamResponse:
@@ -246,11 +247,12 @@ class _Session:
                     raise GatewayPolicyError("invalid_request")
                 await self.listener.operations.acquire()
                 active_websocket_operations.inc()
+                self.attempt = SocketAttempt()
                 self.handler = StreamHandler(
                     self.listener.client,
                     self.settings,
                     self.listener.docling,
-                    correlation_id=uuid4().hex,
+                    correlation_id=self.attempt.id,
                 )
                 self.idle.reschedule(None)
                 dispatch = tasks.create_task(self._dispatch(message.data, self.handler, tasks))
@@ -296,18 +298,22 @@ class _Session:
         # A key may have been revoked during the handshake or between creates.
         await self.listener.admission.check_key(connection)
         await self.listener.admission.revalidate(connection)
-        self.operation = operation
         self._refresh_idle()
-        async with asyncio.timeout(self.settings.websocket.idle_seconds):
+        async with asyncio.timeout(self.settings.websocket.idle_seconds), self._sending:
             handler.progress("provider_create", "attempted")
             await self.provider.send_str(approved)
+            self.operation = operation
             handler.progress("provider_create", "written")
 
     async def _read_provider(self, provider: aiohttp.ClientWebSocketResponse) -> None:
         async for message in provider:
-            if message.type != aiohttp.WSMsgType.TEXT:
-                raise GatewayPolicyError("invalid_request")
-            await self._process_event(message.data)
+            # Even a malformed reply can arrive while send_str is draining.
+            # Wait for the write result before finalizing this operation.
+            async with self._sending:
+                if message.type != aiohttp.WSMsgType.TEXT:
+                    self.attempt.validation = "rejected"
+                    raise GatewayPolicyError("invalid_request")
+                await self._process_event(message.data)
             del message
             if self.handler is None and not self.listener.ready:
                 await self.client.close(code=1001)
@@ -323,13 +329,20 @@ class _Session:
         handler.response_encoded_bytes += len(data.encode())
         handler.progress("provider_event")
         if handler.response_encoded_bytes > self.settings.max_response_bytes:
+            self.attempt.validation = "rejected"
             raise GatewayPolicyError("invalid_request")
         if handler.capture is not None:
             handler.capture.add("provider", data.encode())
-        events = await operation.feed(_decode(data))
+        try:
+            payload = _decode(data)
+            events = await operation.feed(payload)
+        except Exception:
+            self.attempt.validation = "rejected"
+            raise
         if operation.processor.outcome is not None:
+            self.attempt.accept(operation.processor.outcome, payload.get("response"))
             handler.progress(
-                "provider_terminal", operation.processor.outcome, usage=operation.processor.usage
+                "provider_terminal", operation.processor.outcome, usage=dict(self.attempt.counters)
             )
         for event in events:
             remaining = self.settings.max_response_bytes - handler.response_emitted_bytes
@@ -349,8 +362,12 @@ class _Session:
 
     def _finish(self) -> None:
         if self.handler is not None:
-            self.handler.clear_sensitive_state()
-            self.handler = None
-            self.operation = None
+            # Claim the operation before logging or capture cleanup can fail.
+            handler, self.handler = self.handler, None
+            operation, self.operation = self.operation, None
             self.listener.operations.release()
             active_websocket_operations.dec()
+            try:
+                self.attempt.finish(self.connection.app_id, handler, operation)
+            finally:
+                handler.clear_sensitive_state()

@@ -1,13 +1,15 @@
 import asyncio
 import json
+import logging
 import time
 from contextlib import asynccontextmanager
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
 from agentgateway_extproc.config.settings import Settings
 from agentgateway_extproc.controllers.websocket import _Session
+from agentgateway_extproc.lib import operation_events
 from agentgateway_extproc.lib.request_capture import _LIMIT, _body, capture_input
 from agentgateway_extproc.models.admission import metadata_from_request
 from agentgateway_extproc.models.exceptions import GatewayPolicyError
@@ -125,8 +127,9 @@ async def test_two_turn_references_and_withheld_provider_event(admission, captur
 
 @pytest.mark.parametrize("failure", ["receipt", "write"])
 async def test_failed_websocket_terminal_is_not_captured_as_written(
-    failure, capture_sink, reasoning_engine
+    failure, capture_sink, reasoning_engine, caplog
 ):
+    caplog.set_level(logging.INFO, logger=operation_events.__name__)
     client, state = reasoning_engine
     operation = await copilot_socket(client, business=True, notices=False)()
     session, records = capture_sink("copilot-responses")
@@ -140,6 +143,8 @@ async def test_failed_websocket_terminal_is_not_captured_as_written(
     )
     socket = _Session(Mock(settings=Settings()), Mock())
     socket.handler, socket.operation = handler, operation
+    socket.connection = Mock(app_id=None)
+    socket.attempt = operation_events.SocketAttempt()
     written = []
 
     async def write(text):
@@ -156,7 +161,21 @@ async def test_failed_websocket_terminal_is_not_captured_as_written(
             await socket._process_event(json.dumps(event))
         with pytest.raises(GatewayPolicyError if failure == "receipt" else ConnectionError):
             await socket._process_event(json.dumps(terminal))
-    handler.clear_sensitive_state()
+    with patch("agentgateway_extproc.controllers.websocket.active_websocket_operations"):
+        socket._finish()
+    (usage,) = [
+        json.loads(r.message)["studio_websocket"]
+        for r in caplog.records
+        if r.name == operation_events.__name__
+    ]
+    assert usage["provider_outcome"] == "completed" and usage["delivery"] == "partial"
+    assert "private-" not in str(usage) and "opaque-responses-state" not in str(usage)
+    if failure == "write":
+        assert usage["validation"] == "accepted" and usage["usage_evidence"] == "validated"
+        assert usage["total_tokens"] == 30
+    else:
+        assert usage["validation"] == "rejected" and usage["usage_evidence"] == "unavailable"
+        assert not any(key.endswith("_tokens") for key in usage)
     await asyncio.gather(*session.tasks)
     (row,) = records
     assert row["outcome"] == "withheld-or-interrupted"

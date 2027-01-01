@@ -631,6 +631,18 @@ async def test_responses_stream_notice_matches_snapshots(
         assert events[-1]["response"]["output"] == completed
 
 
+async def test_standard_socket_rejects_rotated_reasoning(admission, reasoning_engine):
+    handler = await notice_handler(admission, reasoning_engine[0], "responses", stream=True)
+    processor = WebSocketResponseProcessor(handler, previous_response_id=None)
+    *prefix, end = stream_events("responses", reasoning=True)
+    for event in prefix:
+        processor.feed(event)
+    end["response"]["output"][0]["encrypted_content"] = "opaque-responses-other"
+    with pytest.raises(InvalidReversalError):
+        processor.feed(end)
+    assert not handler.reasoning_digests and not processor.terminal
+
+
 async def test_websocket_readable_reasoning_restores_but_encrypted_state_is_opaque(
     admission, reasoning_engine
 ):
