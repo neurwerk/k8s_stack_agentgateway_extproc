@@ -642,13 +642,13 @@ class _ResponseStream:
             ):
                 raise InvalidReversalError("SSE metadata contains an unauthorized placeholder")
 
-    def _transform_event(self, event: SseEvent) -> list[str]:
+    def _validate_event(self, event: SseEvent) -> dict[str, Any] | None:
         if not event.data:
-            return []
+            return None
         if event.data == "[DONE]":
             if self._profile is not None:
                 self._profile.done(event)
-            return []
+            return None
         try:
             payload = strict_json_loads(event.data)
         except (ValueError, json.JSONDecodeError):
@@ -666,6 +666,9 @@ class _ResponseStream:
                 payload["created"] = self._profile.identity[2]
         if not isinstance(payload, dict):
             raise InvalidReversalError("SSE event data must be a JSON object")
+        return payload
+
+    def _transform_event(self, event: SseEvent, payload: dict[str, Any]) -> list[str]:
         tail = self._transform_payload(payload)
         before_finish = (
             self._finish_nes_text(payload)
@@ -680,6 +683,31 @@ class _ResponseStream:
                 before_finish.append(frame.render())
         event.replace_data(_json_dumps(payload))
         return before_finish
+
+    def _restore_calls(self, tools: FunctionTools, pending: list[dict[str, Any]]) -> None:
+        """Restore each validated JSON object once, including escaped and split aliases."""
+        output = pending[-1]["response"]["output"]
+        arguments: dict[int, str] = {}
+        # The validator matched each snapshot to its fragments. Walk backwards so
+        # only the last delta per call carries the complete restored arguments.
+        for event in reversed(pending):
+            kind = event["type"]
+            if kind == "response.output_item.done" and event["item"]["type"] == "function_call":
+                item = event["item"]
+                if len(item["arguments"]) > MAX_ARGUMENT_CHARS:
+                    raise InvalidReversalError("invalid function arguments")
+                schema = tools.response(item["call_id"], item["name"])
+                encoded = restored_input(
+                    self._handler, schema, strict_json_loads(item["arguments"])
+                )
+                index = event["output_index"]
+                arguments[index] = item["arguments"] = encoded
+                if output:
+                    output[index]["arguments"] = encoded
+            elif kind == "response.function_call_arguments.done":
+                event["arguments"] = arguments[event["output_index"]]
+            elif kind == "response.function_call_arguments.delta":
+                event["delta"] = arguments.pop(event["output_index"], "")
 
     def _transform_payload(self, payload: dict[str, Any]) -> dict[str, Any] | None:
         self._tool_execution_requested |= _requests_tool_execution(self._handler, payload)
@@ -1159,6 +1187,7 @@ class SseResponseProcessor(_ResponseStream):
         """Initialize incremental framing for one HTTP response."""
         super().__init__(handler)
         self._decoder = SseDecoder()
+        self._call_suffix: list[tuple[SseEvent, dict[str, Any]]] = []
 
     def feed(self, text: str, *, final: bool) -> str:
         """Transform complete SSE events and retain terminal frames for notices."""
@@ -1172,21 +1201,45 @@ class SseResponseProcessor(_ResponseStream):
                     raise InvalidReversalError("SSE stream contains data after its terminal event")
                 self._held.append(event)
                 continue
-            output.extend(self._transform_event(event))
-            terminal = self._is_terminal(event)
-            if terminal:
-                self._terminal_seen = True
-            if self._hold_event(event, terminal=terminal):
-                self._held.append(event)
+            payload = self._validate_event(event)
+            if (
+                payload is not None
+                and self._handler.function_tools is not None
+                and self._handler.response_api_kind == "responses"
+                and self._profile is not None
+                and self._profile.call_ids
+            ):
+                # Preserve order from the first function item, before any fragment
+                # transformation. A later bad call or trailing data invalidates all.
+                self._call_suffix.append((event, payload))
                 continue
-            output.append(event.render())
+            output.extend(self._render_event(event, payload))
         if final:
             if self._profile is not None:
                 self._profile.finish()
                 self._handler.reasoning_digests.update(self._profile.reasoning_digests)
+            if self._call_suffix:
+                tools = self._handler.function_tools
+                if tools is None or self._call_suffix[-1][1]["type"] != "response.completed":
+                    raise InvalidReversalError("incomplete function response")
+                self._restore_calls(tools, [data for _, data in self._call_suffix])
+                for event, payload in self._call_suffix:
+                    output.extend(self._render_event(event, payload))
+                self._call_suffix.clear()
             output.extend(self._render_detached_tails(self._finish_channels()))
             output.extend(self._render_terminal())
         return "".join(output)
+
+    def _render_event(self, event: SseEvent, payload: dict[str, Any] | None) -> list[str]:
+        output = self._transform_event(event, payload) if payload is not None else []
+        terminal = self._is_terminal(event)
+        if terminal:
+            self._terminal_seen = True
+        if self._hold_event(event, terminal=terminal):
+            self._held.append(event)
+        else:
+            output.append(event.render())
+        return output
 
 
 def _validate_business_usage(counts: dict[str, int]) -> None:
@@ -1442,36 +1495,11 @@ class WebSocketResponseProcessor(_ResponseStream):
                 for part in item.get(field) or []:
                     part["text"] = _reverse_complete(self._handler, part["text"])
 
-    def _restore_calls(self, tools: FunctionTools) -> None:
-        """Restore each validated JSON object once, including escaped and split aliases."""
-        output = self._pending[-1]["response"]["output"]
-        arguments: dict[int, str] = {}
-        # The validator matched each snapshot to its fragments. Walk backwards so
-        # only the last delta per call carries the complete restored arguments.
-        for event in reversed(self._pending):
-            kind = event["type"]
-            if kind == "response.output_item.done" and event["item"]["type"] == "function_call":
-                item = event["item"]
-                if len(item["arguments"]) > MAX_ARGUMENT_CHARS:
-                    raise InvalidReversalError("invalid function arguments")
-                schema = tools.response(item["call_id"], item["name"])
-                encoded = restored_input(
-                    self._handler, schema, strict_json_loads(item["arguments"])
-                )
-                index = event["output_index"]
-                arguments[index] = item["arguments"] = encoded
-                if output:
-                    output[index]["arguments"] = encoded
-            elif kind == "response.function_call_arguments.done":
-                event["arguments"] = arguments[event["output_index"]]
-            elif kind == "response.function_call_arguments.delta":
-                event["delta"] = arguments.pop(event["output_index"], "")
-
     def _finish_responses(self) -> list[dict[str, object]]:
         pending: list[dict[str, Any]] = []
         tools = self._handler.function_tools
         if tools and self._validator.call_ids:
-            self._restore_calls(tools)
+            self._restore_calls(tools, self._pending)
         elif (
             tools
             and tools.required

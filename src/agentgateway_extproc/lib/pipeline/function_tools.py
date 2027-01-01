@@ -63,7 +63,7 @@ def immutable_values(extracted: ExtractedRequest, controls: dict[str, Any]) -> t
             for key, child in value.items():
                 values.add(key)
                 # With no string leaves the extractor leaves encoded arguments intact.
-                if key == "arguments" and isinstance(child, str) and child.startswith("{"):
+                if key == "arguments" and isinstance(child, str) and child.lstrip().startswith("{"):
                     child = strict_json_loads(child)
                 visit(child)
         elif isinstance(value, list | tuple):
