@@ -2,6 +2,7 @@
 
 import re
 
+from agentgateway_extproc.config.copilot import NES_MODEL
 from agentgateway_extproc.models.admission import AdmissionContext
 from agentgateway_extproc.models.exceptions import GatewayPolicyError
 
@@ -12,7 +13,6 @@ SUGGESTION_HOSTS = frozenset(
         "proxy.individual.githubcopilot.com",
     }
 )
-NES_MODEL = "copilot-nes-oct"
 # vscode-copilot-chat 5863f5a: the paid OCT default uses the Xtab275 prompting strategy.
 _XTAB_SYSTEM = (
     "Predict the next code edit based on user context, following Microsoft content policies "

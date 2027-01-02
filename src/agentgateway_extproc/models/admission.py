@@ -9,6 +9,7 @@ from typing import Annotated, Literal, cast
 from google.protobuf.json_format import MessageToDict
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from agentgateway_extproc.config.copilot import INLINE_ENGINE, NES_MODEL
 from agentgateway_extproc.gen import ext_proc_pb2
 from agentgateway_extproc.models.destination import (
     DESTINATION_POLICY_NAMESPACE,
@@ -277,6 +278,21 @@ class AdmissionEnvelope(AdmissionModel):
             if not {"llm:invoke", f"model:{model}:invoke"} <= set(target.required_permissions):
                 raise ValueError("reroute target omits required invocation permissions")  # noqa: TRY003
 
+    def _check_suggestion_model(self, requested: str, resolved: str, destination: str) -> None:
+        context = self.request_context
+        if context.provider_id != "github-copilot":
+            return
+        # A conversation grant cannot authorize a URL-addressed completion.
+        # Next-edit models also require an explicit Chat binding.
+        names = {requested, resolved}
+        if INLINE_ENGINE in names and context.protocol_profile != "github-copilot-inline-v1":
+            raise GatewayPolicyError("unknown_model")
+        if NES_MODEL in names and (
+            destination == COPILOT_SUBSCRIPTION
+            or context.protocol_profile != "github-copilot-chat-v1"
+        ):
+            raise GatewayPolicyError("unknown_model")
+
     def resolve_model(self, requested_model: str) -> RequestContext:
         """Make the sole model selection used by policy, authorization and final dispatch."""
         policy = self.destination_policy
@@ -323,6 +339,7 @@ class AdmissionEnvelope(AdmissionModel):
             resolved = requested_model
         elif context.protocol_profile == "github-copilot-messages-v1":
             raise GatewayPolicyError("unsupported_feature")
+        self._check_suggestion_model(requested_model, resolved, model)
         required = set(binding.required_permissions)
         if context.provider_credential_source == "global":
             required.add(f"provider:{context.provider_id}:global-use")
