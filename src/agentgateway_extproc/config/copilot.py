@@ -4,6 +4,17 @@ from dataclasses import dataclass, replace
 
 INLINE_ENGINE = "gpt-41-copilot"
 NES_MODEL = "copilot-nes-oct"
+SUGGESTION_HOSTS = frozenset(
+    {
+        "copilot-proxy.githubusercontent.com",
+        "proxy.business.githubcopilot.com",
+        "proxy.individual.githubcopilot.com",
+    }
+)
+# Known suggestion alternatives without an approved wire contract.
+RESERVED_SUGGESTION_MODELS = frozenset(
+    {"gpt-4o-copilot", "copilot-nes-lysithea-24", "copilot-nes-xtab", "nes-callisto"}
+)
 
 
 @dataclass(frozen=True)

@@ -9,7 +9,12 @@ from typing import Annotated, Literal, cast
 from google.protobuf.json_format import MessageToDict
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from agentgateway_extproc.config.copilot import INLINE_ENGINE, NES_MODEL
+from agentgateway_extproc.config.copilot import (
+    INLINE_ENGINE,
+    NES_MODEL,
+    RESERVED_SUGGESTION_MODELS,
+    SUGGESTION_HOSTS,
+)
 from agentgateway_extproc.gen import ext_proc_pb2
 from agentgateway_extproc.models.destination import (
     DESTINATION_POLICY_NAMESPACE,
@@ -282,16 +287,18 @@ class AdmissionEnvelope(AdmissionModel):
         context = self.request_context
         if context.provider_id != "github-copilot":
             return
-        # A conversation grant cannot authorize a URL-addressed completion.
-        # Next-edit models also require an explicit Chat binding.
+        # Neither side of a fixed alias may turn a suggestion grant into ordinary Chat.
         names = {
             name.removeprefix("remote/github/copilot/")
             for name in (requested, resolved, destination)
         }
+        if names & RESERVED_SUGGESTION_MODELS:
+            raise GatewayPolicyError("unknown_model")
         if INLINE_ENGINE in names and context.protocol_profile != "github-copilot-inline-v1":
             raise GatewayPolicyError("unknown_model")
         if NES_MODEL in names and (
             destination == COPILOT_SUBSCRIPTION
+            or context.upstream_authority not in SUGGESTION_HOSTS
             or context.protocol_profile != "github-copilot-chat-v1"
         ):
             raise GatewayPolicyError("unknown_model")
