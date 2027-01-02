@@ -284,7 +284,10 @@ class AdmissionEnvelope(AdmissionModel):
             return
         # A conversation grant cannot authorize a URL-addressed completion.
         # Next-edit models also require an explicit Chat binding.
-        names = {requested, resolved}
+        names = {
+            name.removeprefix("remote/github/copilot/")
+            for name in (requested, resolved, destination)
+        }
         if INLINE_ENGINE in names and context.protocol_profile != "github-copilot-inline-v1":
             raise GatewayPolicyError("unknown_model")
         if NES_MODEL in names and (

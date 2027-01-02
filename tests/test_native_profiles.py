@@ -3588,6 +3588,31 @@ async def test_copilot_nes_text_tail_before_choice_finish(suffix, on_finish, nat
     assert [e.data for e in SseDecoder().feed(terminal.decode(), final=True)] == ["[DONE]"]
 
 
+async def reject_suggestion(kind, admission, headers, model, engine):
+    profile = "responses" if kind == "socket" else kind
+    payload: dict[str, object] = {"model": model}
+    if profile == "responses":
+        payload.update(input="Jane Doe", store=False)
+    elif profile == "inline":
+        payload = inline_request()
+    else:
+        payload["messages"] = [{"role": "user", "content": "Jane Doe"}]
+        if profile == "messages":
+            payload.update(max_tokens=64, stream=True)
+    client, state = engine
+    handler = StreamHandler(client)
+    with pytest.raises(GatewayPolicyError) as denied:
+        await handler.handle(header_request(headers, policy=admission))
+        if kind == "socket":
+            await inspect_websocket_request(
+                handler, payload, inherited_sources=[], session_id="gateway"
+            )
+        else:
+            await handler.handle(body_request(encoded(payload), policy=admission))
+    assert not state["segments"] and handler.request_context is None
+    return denied.value.code
+
+
 @pytest.mark.parametrize("kind", ["chat", "messages", "responses", "socket"])
 @pytest.mark.parametrize("subscription", [False, True])
 async def test_inline_engine_cannot_use_conversation_grants(kind, subscription, reasoning_engine):
@@ -3597,24 +3622,32 @@ async def test_inline_engine_cannot_use_conversation_grants(kind, subscription, 
         admission, headers, _ = subscription_turn(profile)
     else:
         admission, headers = bound_copilot(profile, "api.githubcopilot.com", model)
-    payload: dict[str, object] = {"model": model}
-    if profile == "responses":
-        payload.update(input="Jane Doe", store=False)
-    else:
-        payload["messages"] = [{"role": "user", "content": "Jane Doe"}]
-        if profile == "messages":
-            payload.update(max_tokens=64, stream=True)
-    client, state = reasoning_engine
-    handler = StreamHandler(client)
-    await handler.handle(header_request(headers, policy=admission))
-    with pytest.raises(GatewayPolicyError):
-        if kind == "socket":
-            await inspect_websocket_request(
-                handler, payload, inherited_sources=[], session_id="gateway"
-            )
-        else:
-            await handler.handle(body_request(encoded(payload), policy=admission))
-    assert not state["segments"] and handler.request_context is None
+    await reject_suggestion(kind, admission, headers, model, reasoning_engine)
+
+
+@pytest.mark.parametrize(
+    "kind,destination",
+    [
+        ("chat", "gpt-41-copilot"),
+        ("chat", "remote/github/copilot/gpt-41-copilot"),
+        ("responses", "gpt-41-copilot"),
+        ("responses", "remote/github/copilot/gpt-41-copilot"),
+        ("socket", "remote/github/copilot/gpt-41-copilot"),
+        ("inline", "copilot-nes-oct"),
+        ("inline", "remote/github/copilot/copilot-nes-oct"),
+    ],
+)
+async def test_suggestion_grant_cannot_be_reused_through_provider_alias(
+    kind, destination, reasoning_engine
+):
+    profile = "responses" if kind == "socket" else kind
+    inline = kind == "inline"
+    host = "proxy.business.githubcopilot.com" if inline else "api.githubcopilot.com"
+    model = "gpt-41-copilot" if inline else "other"
+    admission, headers = bound_copilot(profile, host, model)
+    admission = json.loads(json.dumps(admission).replace("example-chat", destination))
+    code = await reject_suggestion(kind, admission, headers, model, reasoning_engine)
+    assert code == "unknown_model"
 
 
 @pytest.mark.parametrize(
