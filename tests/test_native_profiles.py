@@ -1917,32 +1917,17 @@ def test_copilot_incomplete_reserved_token_still_aborts(tail):
         processor.feed("data: " + json.dumps(chunk) + "\n\n", final=True)
 
 
-@pytest.mark.parametrize("prediction_only", [False, True])
-async def test_copilot_nes_prediction_is_an_independent_edit_window(native_engine, prediction_only):
-    # vscode-copilot-chat 5863f5a: Xtab275 edit-window text, serialized via createCapiRequestBody.
+async def test_copilot_nes_payload_cannot_use_an_explicit_conversation_binding(native_engine):
     client, calls = native_engine
     admission, headers = copilot_route("chat")
     payload = json.loads((FIXTURES / "copilot-nes-request.json").read_text())
     admission["model_bindings"]["example-chat"]["upstream_model"] = payload["model"]
-    if prediction_only:
-        payload["messages"][1]["content"] = "Suggest the next edit."
     handler = StreamHandler(client)
     await handler.handle(header_request(headers, policy=admission))
-    result = await handler.handle(body_request(encoded(payload), policy=admission))
-    assert result is not None and result.HasField("request_body")
-    assert len(calls) == 1
-    assert [s["text"] for s in calls[0]["segments"]] == [
-        *(m["content"] for m in payload["messages"]),
-        payload["prediction"]["content"],
-    ]
-    assert calls[0]["scope"] == "request" and calls[0]["text_pii_enabled"]
-    expected = json.loads(json.dumps(payload).replace("Jane Doe", REVERSIBLE_TOKEN))
-    expected["messages"].insert(0, {"role": "system", "content": GUARD_INSTRUCTION})
-    assert json.loads(result.request_body.response.body_mutation.body) == expected
-    context = MessageToDict(result.dynamic_metadata)["neurwerk.request_context"]
-    assert context["resolved_model"] == payload["model"]
-    assert context["upstream_authority"] == "api.githubcopilot.com"
-    assert context["request_text_inspection"] == "scanned"
+    with pytest.raises(GatewayPolicyError) as denied:
+        await handler.handle(body_request(encoded(payload), policy=admission))
+    assert denied.value.code == "unknown_model"
+    assert not calls and handler.request_context is None
 
 
 @pytest.mark.parametrize("kind", ["chat", "responses"])
@@ -3488,10 +3473,16 @@ async def test_copilot_diagnostic_turn_depends_on_bound_authority(
 
 
 @pytest.mark.parametrize("host", _PROXY_HOSTS)
-@pytest.mark.parametrize("variant", ["prediction", "no_prediction", "empty_prediction_removed"])
+@pytest.mark.parametrize(
+    "variant", ["prediction", "prediction_only", "no_prediction", "empty_prediction_removed"]
+)
 async def test_copilot_suggestion_host_scans_native_nes(host, variant, native_engine):
+    # vscode-copilot-chat 5863f5a: Xtab275 edit-window text, serialized via createCapiRequestBody.
     payload = json.loads((FIXTURES / "copilot-nes-request.json").read_text())
-    if variant != "prediction":
+    if variant == "prediction_only":
+        user = payload["messages"][1]
+        user["content"] = user["content"].replace("Jane Doe", "owner")
+    elif variant != "prediction":
         del payload["prediction"]
     if variant == "no_prediction":
         payload["max_tokens"] = 4096
@@ -3505,6 +3496,7 @@ async def test_copilot_suggestion_host_scans_native_nes(host, variant, native_en
     if "prediction" in payload:
         expected_segments.append(payload["prediction"]["content"])
     assert len(calls) == 1 and calls[0]["destination_model"] == "example-chat"
+    assert calls[0]["scope"] == "request" and calls[0]["text_pii_enabled"]
     assert [s["text"] for s in calls[0]["segments"]] == expected_segments
     expected = json.loads(json.dumps(payload).replace("Jane Doe", REVERSIBLE_TOKEN))
     expected["messages"].insert(0, {"role": "system", "content": GUARD_INSTRUCTION})
@@ -3613,6 +3605,38 @@ async def reject_suggestion(kind, admission, headers, model, engine):
     return denied.value.code
 
 
+@pytest.mark.parametrize(
+    "kind,model",
+    [
+        ("chat", "copilot-nes-lysithea-24"),
+        ("messages", "copilot-nes-xtab"),
+        ("responses", "nes-callisto"),
+        ("socket", "copilot-nes-oct"),
+        ("socket", "copilot-nes-lysithea-24"),
+        ("socket", "gpt-4o-copilot"),
+    ],
+)
+async def test_suggestion_model_cannot_use_subscription(kind, model, reasoning_engine):
+    admission, headers, _ = subscription_turn("responses" if kind == "socket" else kind)
+    code = await reject_suggestion(kind, admission, headers, model, reasoning_engine)
+    assert code == "unknown_model"
+
+
+async def test_suggestion_reservations_preserve_conversation_model(native_engine):
+    client, calls = native_engine
+    turn = subscription_turn("chat")
+    turn[2]["model"] = "gpt-4o"
+    handler, _ = await start_subscription(turn, client)
+    assert handler.request_context.resolved_model == "gpt-4o" and len(calls) == 1
+
+
+async def test_unqualified_inline_engine_is_denied_even_with_a_binding(reasoning_engine):
+    model = "gpt-4o-copilot"
+    admission, headers = bound_copilot("inline", "proxy.business.githubcopilot.com", model)
+    code = await reject_suggestion("inline", admission, headers, model, reasoning_engine)
+    assert code == "unknown_model"
+
+
 @pytest.mark.parametrize("kind", ["chat", "messages", "responses", "socket"])
 @pytest.mark.parametrize("subscription", [False, True])
 async def test_inline_engine_cannot_use_conversation_grants(kind, subscription, reasoning_engine):
@@ -3633,6 +3657,9 @@ async def test_inline_engine_cannot_use_conversation_grants(kind, subscription, 
         ("responses", "gpt-41-copilot"),
         ("responses", "remote/github/copilot/gpt-41-copilot"),
         ("socket", "remote/github/copilot/gpt-41-copilot"),
+        ("socket", "remote/github/copilot/copilot-nes-lysithea-24"),
+        ("chat", "copilot-nes-oct"),
+        ("chat", "nes-callisto"),
         ("inline", "copilot-nes-oct"),
         ("inline", "remote/github/copilot/copilot-nes-oct"),
     ],
@@ -3652,7 +3679,12 @@ async def test_suggestion_grant_cannot_be_reused_through_provider_alias(
 
 @pytest.mark.parametrize(
     "requested,upstream",
-    [("example-chat", "gpt-41-copilot"), ("gpt-41-copilot", "other"), ("copilot-nes-oct", None)],
+    [
+        ("example-chat", "gpt-41-copilot"),
+        ("example-chat", "copilot-nes-xtab"),
+        ("gpt-41-copilot", "other"),
+        ("copilot-nes-oct", None),
+    ],
 )
 async def test_suggestion_model_cannot_be_a_chat_alias_or_fallback(
     requested, upstream, native_engine
@@ -3667,8 +3699,9 @@ async def test_suggestion_model_cannot_be_a_chat_alias_or_fallback(
     handler = StreamHandler(client)
     await handler.handle(header_request(headers, policy=admission))
     payload = {"model": requested, "messages": [{"role": "user", "content": "Jane Doe"}]}
-    with pytest.raises(GatewayPolicyError):
+    with pytest.raises(GatewayPolicyError) as denied:
         await handler.handle(body_request(encoded(payload), policy=admission))
+    assert denied.value.code == "unknown_model"
     assert not calls and handler.request_context is None
 
 

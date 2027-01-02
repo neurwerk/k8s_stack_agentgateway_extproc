@@ -9,9 +9,8 @@ from dataclasses import dataclass
 from typing import Literal, cast
 
 from agentgateway_extproc.config.client_profiles import NEGOTIATION_HEADERS, ClientProfiles
-from agentgateway_extproc.config.copilot import CLIENT_HEADERS
+from agentgateway_extproc.config.copilot import CLIENT_HEADERS, SUGGESTION_HOSTS
 from agentgateway_extproc.gen import ext_proc_pb2, shared_envoy_pb2
-from agentgateway_extproc.lib.pipeline.copilot_suggestions import SUGGESTION_HOSTS
 from agentgateway_extproc.models.admission import AdmissionEnvelope
 from agentgateway_extproc.models.exceptions import GatewayPolicyError
 from agentgateway_extproc.models.types import PROVIDER_CREDENTIAL_HEADERS, REQUEST_HEADERS
