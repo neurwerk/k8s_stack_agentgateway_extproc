@@ -19,7 +19,7 @@ from agentgateway_extproc.lib.engine.client import EngineClient
 from agentgateway_extproc.lib.http import create_mtls_context, create_session
 from agentgateway_extproc.lib.json_limits import strict_json_loads
 from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
-from agentgateway_extproc.lib.operation_events import SocketAttempt
+from agentgateway_extproc.lib.operation_events import SocketAttempt, grant_denial
 from agentgateway_extproc.lib.pipeline.conversation import (
     ConversationState,
     ResponseOperation,
@@ -29,6 +29,7 @@ from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
 from agentgateway_extproc.lib.request_capture import capture_input
 from agentgateway_extproc.lib.websocket_admission import WebSocketAdmission
 from agentgateway_extproc.metrics import active_websocket_operations, active_websockets
+from agentgateway_extproc.models.admission import MissingGrantError
 from agentgateway_extproc.models.exceptions import GatewayPolicyError
 
 _ERROR = {
@@ -277,7 +278,11 @@ class _Session:
                 handler.capture_id, handler.admission, text.encode(), complete=True, websocket=True
             )
         handler.notice_preferences = await self.listener.preferences.get(context)
-        operation = await self.state.prepare(handler, _decode(text))
+        try:
+            operation = await self.state.prepare(handler, _decode(text))
+        except MissingGrantError as exc:
+            grant_denial(handler, exc, "websocket")
+            raise
         approved = _encode(operation.payload, self.settings.max_transformed_request_bytes)
         if handler.capture is not None:
             handler.capture.add("transformed", approved.encode())

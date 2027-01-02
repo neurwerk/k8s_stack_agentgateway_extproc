@@ -441,6 +441,8 @@ async def _exercise_turns(socket, create, case, key_allowed):
 def _ws_gateway(case, handoff, file, events):
     if case.startswith("key_"):
         _key_handoff(handoff)
+        if case == "key_missing_grant":
+            handoff["request_context"]["permissions"].remove("model:example-chat:invoke")
     elif case.endswith(".githubcopilot.com"):
         _copilot_origins(handoff, file, case)
         handoff["request_context"]["permissions"].append("model:example-chat:invoke")
@@ -511,6 +513,17 @@ def _check_accounting(case, events, handoff, caplog):
     ):
         assert private not in "".join(lines)
     records = [json.loads(line) for line in lines]
+    denials = [r["grant_denial"] for r in records if r["event"] == "grant_denial"]
+    if case == "key_missing_grant":
+        (denial,) = denials
+        assert denial["principal_id"] == handoff["request_context"]["principal_id"]
+        assert denial["credential_id"] == "synthetic-key"
+        assert denial["destination_id"] == "example-chat"
+        assert denial["transport"] == "websocket"
+        assert "provider-chat" not in str(denial)
+        assert "stage=provider_create" not in caplog.text
+    else:
+        assert not denials
     rows = [r["studio_websocket"] for r in records if r["event"] == "websocket_operation"]
     expected = 2 if case == "turns" else events.count("message")
     assert len(rows) == len({row["id"] for row in rows}) == expected
@@ -584,6 +597,7 @@ async def _check_capture(case, capture, records, handoff):
         ("response_over", ["upgrade", "message"]),
         ("key_allowed", _TWO_KEY_CREATES),
         ("key_denied", ["refresh"]),
+        ("key_missing_grant", []),
         ("key_unavailable", ["refresh"]),
         ("key_redirect", ["refresh"]),
         ("key_revoked_after_scan", ["revoked", "refresh"]),
@@ -659,7 +673,9 @@ async def test_ws_listener_dispatch_boundary(
                     assert "malformed-sentinel" not in await response.text()
                     assert "malformed-sentinel" not in caplog.text
             async with client.ws_connect(url, headers=headers) as socket:
-                model = "provider-chat" if copilot else "example-chat"
+                model = (
+                    "provider-chat" if copilot or case == "key_missing_grant" else "example-chat"
+                )
                 create = json.dumps(
                     {"type": "response.create", "model": model, "input": "Jane Doe"}
                 )

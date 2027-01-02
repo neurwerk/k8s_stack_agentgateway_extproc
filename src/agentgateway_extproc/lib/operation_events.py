@@ -1,4 +1,4 @@
-"""Content-free accounting for individual Responses WebSocket creates."""
+"""Content-free admission audits and individual Responses WebSocket accounting."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from agentgateway_extproc.models.exceptions import InvalidReversalError
 if TYPE_CHECKING:
     from agentgateway_extproc.lib.pipeline.conversation import ResponseOperation
     from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
+    from agentgateway_extproc.models.admission import MissingGrantError
 
 _log = logging.getLogger(__name__)
 _TERMINALS = {"completed", "incomplete", "failed"}
@@ -45,6 +46,38 @@ def configure_events() -> None:
 
 def _emit(event: str, **fields: object) -> None:
     _log.info(json.dumps({"event": event, **fields}, separators=(",", ":")))
+
+
+def grant_denial(
+    handler: StreamHandler, error: MissingGrantError, transport: Literal["http", "websocket"]
+) -> None:
+    """Attribute a rejected invocation from verified admission, without a usage record."""
+    if handler.admission is None:
+        return
+    context = handler.admission.request_context
+    audit = context.model_dump(
+        include={
+            "principal_id",
+            "credential_id",
+            "credential_kind",
+            "entry_mode",
+            "binding_id",
+            "provider_id",
+            "destination_kind",
+            "protocol_profile",
+            "operation_id",
+            "policy_revision",
+        },
+        exclude_none=True,
+    )
+    audit.update(
+        request_id=handler.correlation_id,
+        transport=transport,
+        destination_id=error.destination_id,
+        decision=error.code,
+        stage="request_admission",
+    )
+    _emit("grant_denial", grant_denial=audit)
 
 
 def _counters(value: object) -> dict[str, int]:
