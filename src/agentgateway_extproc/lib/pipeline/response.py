@@ -44,7 +44,7 @@ from agentgateway_extproc.models.types import RESERVED_PLACEHOLDER_PREFIX_RE
 if TYPE_CHECKING:
     from agentgateway_extproc.lib.pipeline.function_tools import FunctionTools
     from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler
-    from agentgateway_extproc.models.openai_response import ResponsesSocket
+    from agentgateway_extproc.models.openai_response import ResponsesProfile
 
 _RESPONSES_ITEM_DONE = {
     "response.output_text.done",
@@ -173,8 +173,8 @@ def _reverse_json_values(
         transformed: dict[str, Any] = {}
         for key, item in value.items():
             if protocol_fields and _reasoning_field(handler.response_api_kind, value, key, path):
-                # Never rewrite signed or encrypted state here. The WebSocket processor
-                # handles editable Responses reasoning before this protocol traversal.
+                # Never rewrite signed or encrypted state here. Editable Responses
+                # reasoning is handled before this protocol traversal.
                 transformed[key] = item
             elif key in reflections:
                 transformed[key] = reflections[key]
@@ -588,6 +588,7 @@ class _ResponseStream:
     def __init__(self, handler: StreamHandler) -> None:
         """Initialize event framing and stream-local output channels."""
         self._handler = handler
+        self._responses_profile = _responses_profile(handler)
         self._nes_text = handler.admission is not None and is_nes_route(
             handler.admission.request_context
         )
@@ -659,7 +660,12 @@ class _ResponseStream:
         except (ValueError, json.JSONDecodeError):
             raise InvalidReversalError("profile SSE data must be JSON") from None
         if self._profile is not None:
-            self._profile.accept(event, payload)
+            business = self._responses_profile == "copilot_business"
+            if business and isinstance(payload, dict):
+                _discard_business_settings(payload)
+            self._profile.accept(event, payload, profile=self._responses_profile)
+            if business and self._profile.terminal:
+                _response_usage(payload["response"].get("usage"), check_totals=True)
             if self._profile.identity is not None:
                 _check_subscription_model(self._handler, self._profile.identity[1])
             if (
@@ -674,6 +680,8 @@ class _ResponseStream:
         return payload
 
     def _transform_event(self, event: SseEvent, payload: dict[str, Any]) -> list[str]:
+        if self._responses_profile == "copilot_business":
+            self._restore_response_reasoning(payload)
         tail = self._transform_payload(payload)
         before_finish = (
             self._finish_nes_text(payload)
@@ -688,6 +696,32 @@ class _ResponseStream:
                 before_finish.append(frame.render())
         event.replace_data(_json_dumps(payload))
         return before_finish
+
+    def _restore_response_reasoning(self, payload: dict[str, Any]) -> None:
+        response = payload.get("response")
+        if response is not None:
+            for item in response["output"]:
+                self._restore_reasoning_item(item)
+        if "item" in payload:
+            self._restore_reasoning_item(payload["item"])
+        event_type = payload["type"]
+        if event_type.startswith(("response.reasoning_summary_text.", "response.reasoning_text.")):
+            if event_type.endswith(".delta"):
+                index = payload.get("summary_index", payload.get("content_index"))
+                key = f"{event_type}:{payload['output_index']}:{index}"
+                self._transform_stream_string(payload, "delta", key)
+            else:
+                payload["text"] = _reverse_complete(self._handler, payload["text"])
+        elif event_type == "response.reasoning_summary_part.done":
+            part = payload["part"]
+            part["text"] = _reverse_complete(self._handler, part["text"])
+
+    def _restore_reasoning_item(self, item: dict[str, Any]) -> None:
+        # Responses replay fingerprints cover only encrypted_content.
+        if item["type"] == "reasoning":
+            for field in ("summary", "content"):
+                for part in item.get(field) or []:
+                    part["text"] = _reverse_complete(self._handler, part["text"])
 
     def _restore_calls(self, tools: FunctionTools, pending: list[dict[str, Any]]) -> None:
         """Restore each validated JSON object once, including escaped and split aliases."""
@@ -1305,7 +1339,7 @@ def _token_count(value: object) -> int:
     return value
 
 
-def _socket_profile(handler: StreamHandler) -> ResponsesSocket:
+def _responses_profile(handler: StreamHandler) -> ResponsesProfile:
     admission = handler.admission
     if not admission or admission.request_context.protocol_profile != "github-copilot-responses-v1":
         return "standard"
@@ -1339,6 +1373,11 @@ def _discard_business_metadata(payload: dict[str, object]) -> None:
             raise InvalidReversalError("unexpected Copilot accounting")
     if payload.pop("copilot_annotations", {}) != {}:
         raise InvalidReversalError("unsupported Copilot annotations")
+    _discard_business_settings(payload)
+
+
+def _discard_business_settings(payload: dict[str, object]) -> None:
+    """Only these provider settings are known not to carry content."""
     response = payload.get("response")
     if isinstance(response, dict) and (
         response.pop("input_transformations", None) not in (None, [])
@@ -1397,7 +1436,6 @@ class WebSocketResponseProcessor(_ResponseStream):
         )
         self._previous_response_id = previous_response_id
         self._generate = generate
-        self._socket_profile = _socket_profile(handler)
         self._pending: list[dict[str, Any]] = []
         self.outcome: str | None = None
         self.call_ids: set[str] = set()
@@ -1421,7 +1459,7 @@ class WebSocketResponseProcessor(_ResponseStream):
     ) -> list[dict[str, object]]:
         """Consume one decoded provider event without transport framing."""
         try:
-            business = self._socket_profile == "copilot_business"
+            business = self._responses_profile == "copilot_business"
             if business:
                 _discard_business_metadata(payload)
                 if closed_items:
@@ -1429,7 +1467,7 @@ class WebSocketResponseProcessor(_ResponseStream):
             sanitized = self._validator.accept_websocket(
                 payload,
                 previous_response_id=self._previous_response_id,
-                profile=self._socket_profile,
+                profile=self._responses_profile,
                 progress=self._handler.progress,
             )
             response = payload.get("response")
@@ -1471,7 +1509,7 @@ class WebSocketResponseProcessor(_ResponseStream):
             return True
         # On disconnect Copilot can treat a finished message as a successful response,
         # even without response.completed. Text deltas can still stream immediately.
-        if self._socket_profile == "copilot_business":
+        if self._responses_profile == "copilot_business":
             match payload:
                 case {"type": "response.output_item.done", "item": {"type": "message"}}:
                     return True
@@ -1479,34 +1517,12 @@ class WebSocketResponseProcessor(_ResponseStream):
 
     def _restore_event(self, payload: dict[str, Any]) -> dict[str, Any] | None:
         response = payload.get("response")
-        if response is not None:
-            if isinstance(metadata := response.get("metadata"), dict):
-                response["metadata"] = {
-                    key: _reverse_complete(self._handler, value) for key, value in metadata.items()
-                }
-            for item in response["output"]:
-                self._restore_reasoning_item(item)
-        if "item" in payload:
-            self._restore_reasoning_item(payload["item"])
-        event_type = payload["type"]
-        if event_type.startswith(("response.reasoning_summary_text.", "response.reasoning_text.")):
-            if event_type.endswith(".delta"):
-                index = payload.get("summary_index", payload.get("content_index"))
-                key = f"{event_type}:{payload['output_index']}:{index}"
-                self._transform_stream_string(payload, "delta", key)
-            else:
-                payload["text"] = _reverse_complete(self._handler, payload["text"])
-        elif event_type == "response.reasoning_summary_part.done":
-            part = payload["part"]
-            part["text"] = _reverse_complete(self._handler, part["text"])
+        if response is not None and isinstance(metadata := response.get("metadata"), dict):
+            response["metadata"] = {
+                key: _reverse_complete(self._handler, value) for key, value in metadata.items()
+            }
+        self._restore_response_reasoning(payload)
         return self._transform_payload(payload)
-
-    def _restore_reasoning_item(self, item: dict[str, Any]) -> None:
-        # Responses replay fingerprints cover only encrypted_content.
-        if item["type"] == "reasoning":
-            for field in ("summary", "content"):
-                for part in item.get(field) or []:
-                    part["text"] = _reverse_complete(self._handler, part["text"])
 
     def _finish_responses(self) -> list[dict[str, object]]:
         pending: list[dict[str, Any]] = []
