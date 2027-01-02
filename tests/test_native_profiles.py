@@ -2171,6 +2171,16 @@ async def test_business_sse_rejects_unqualified_metadata(change, business_sse, r
         await stream_part(handler, business_sse[0], event_bytes("responses", first | change))
 
 
+async def test_business_sse_does_not_restore_protocol_metadata(business_sse, reasoning_engine):
+    handler, _ = await start_subscription(business_sse, reasoning_engine[0])
+    assert REVERSIBLE_TOKEN in handler.reversal_map
+    first = _business_sse_events()[0]
+    first["response"]["metadata"] = {"description": REVERSIBLE_TOKEN}
+    with pytest.raises(InvalidReversalError, match="protocol field contains a placeholder"):
+        await stream_part(handler, business_sse[0], event_bytes("responses", first))
+    assert not handler.response_emitted_bytes and not reasoning_engine[1]["receipts"]
+
+
 @pytest.mark.parametrize("case", ["coordinate", "metadata", "terminal", "reasoning"])
 async def test_business_sse_checks_full_snapshots(case, business_sse, reasoning_engine):
     handler, _ = await start_subscription(business_sse, reasoning_engine[0])

@@ -681,7 +681,7 @@ class _ResponseStream:
 
     def _transform_event(self, event: SseEvent, payload: dict[str, Any]) -> list[str]:
         if self._responses_profile == "copilot_business":
-            self._restore_response_fields(payload)
+            self._restore_response_reasoning(payload)
         tail = self._transform_payload(payload)
         before_finish = (
             self._finish_nes_text(payload)
@@ -697,13 +697,9 @@ class _ResponseStream:
         event.replace_data(_json_dumps(payload))
         return before_finish
 
-    def _restore_response_fields(self, payload: dict[str, Any]) -> None:
+    def _restore_response_reasoning(self, payload: dict[str, Any]) -> None:
         response = payload.get("response")
         if response is not None:
-            if isinstance(metadata := response.get("metadata"), dict):
-                response["metadata"] = {
-                    key: _reverse_complete(self._handler, value) for key, value in metadata.items()
-                }
             for item in response["output"]:
                 self._restore_reasoning_item(item)
         if "item" in payload:
@@ -1520,7 +1516,12 @@ class WebSocketResponseProcessor(_ResponseStream):
         return False
 
     def _restore_event(self, payload: dict[str, Any]) -> dict[str, Any] | None:
-        self._restore_response_fields(payload)
+        response = payload.get("response")
+        if response is not None and isinstance(metadata := response.get("metadata"), dict):
+            response["metadata"] = {
+                key: _reverse_complete(self._handler, value) for key, value in metadata.items()
+            }
+        self._restore_response_reasoning(payload)
         return self._transform_payload(payload)
 
     def _finish_responses(self) -> list[dict[str, object]]:
