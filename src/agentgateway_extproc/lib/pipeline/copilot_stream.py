@@ -59,6 +59,7 @@ class CopilotCompletionStream:
         self._active = {i: PlaceholderStreamRewriter(reversal) for i in range(choices)}
         self._decoder = SseDecoder()
         self._done = False
+        self._usage_seen = False
 
     def feed(self, text: str, *, final: bool) -> str:
         """Require complete data-only events, one finish per choice and a terminal marker."""
@@ -75,6 +76,13 @@ class CopilotCompletionStream:
                     chunk = _Chunk.model_validate(strict_json_loads(event.data))
                 except ValueError:
                     raise InvalidReversalError from None
+                if (usage := chunk.usage) is not None:
+                    if (
+                        self._usage_seen
+                        or usage.prompt_tokens + usage.completion_tokens != usage.total_tokens
+                    ):
+                        raise InvalidReversalError
+                    self._usage_seen = True
                 for choice in chunk.choices:
                     self._restore(choice)
                 event.replace_data(json.dumps(chunk.model_dump(exclude_unset=True)))

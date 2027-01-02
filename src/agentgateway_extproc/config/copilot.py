@@ -2,6 +2,9 @@
 
 from dataclasses import dataclass, replace
 
+INLINE_ENGINE = "gpt-41-copilot"
+NES_MODEL = "copilot-nes-oct"
+
 
 @dataclass(frozen=True)
 class ModelCompatibility:
