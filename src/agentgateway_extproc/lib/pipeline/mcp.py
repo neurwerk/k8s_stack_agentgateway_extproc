@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from mcp_types import (
     PROTOCOL_VERSION_META_KEY,
+    CallToolResult,
     MissingRequiredClientCapabilityErrorData,
     UnsupportedProtocolVersionErrorData,
 )
@@ -469,9 +470,30 @@ def _process_mcp_response_payload(handler: StreamHandler, payload: Any, text: st
         if _mcp_pii_enabled(handler):
             _reject_candidates(payload)
         return text
+    if "result" in payload:
+        _validate_tool_result(payload["result"], context.protocol_version)
     transformed = _reverse_tool_response(handler, payload) if _mcp_pii_enabled(handler) else payload
     transformed = _stamp_tool_response(handler, transformed)
     return text if transformed == payload else _json_dumps(transformed)
+
+
+def _validate_tool_result(result: object, version: str) -> None:
+    """Validate the complete tool result, not a different member of the modern result union."""
+    if not isinstance(result, dict):
+        raise McpProtocolError("MCP tool result must be an object")
+    structured = result.get("structuredContent", {})
+    if version == MCP_PROTOCOL_VERSION and not isinstance(structured, dict):
+        raise McpProtocolError("legacy MCP structured content must be an object")
+    # Empty and structured-only replies may omit content. Never infer a block's type.
+    content = result.get("content", [])
+    if not isinstance(content, list) or any(
+        not isinstance(block, dict) or "type" not in block for block in content
+    ):
+        raise McpProtocolError("invalid MCP tool content")
+    try:
+        CallToolResult.model_validate({"content": [], **result}, strict=True, by_name=False)
+    except ValueError as exc:
+        raise McpProtocolError("invalid MCP tool result") from exc
 
 
 def _stamp_tool_response(handler: StreamHandler, payload: dict[str, Any]) -> dict[str, Any]:
@@ -481,13 +503,11 @@ def _stamp_tool_response(handler: StreamHandler, payload: dict[str, Any]) -> dic
     policy = handler.destination_policy
     if not isinstance(policy, McpDestinationPolicy):
         raise McpProtocolError("MCP response has no destination policy")
+    if "error" in payload:
+        return payload
     transformed = deepcopy(payload)
-    result = transformed.get("result")
-    if not isinstance(result, dict):
-        return transformed
+    result = transformed["result"]
     content = result.get("content", [])
-    if not isinstance(content, list):
-        raise McpProtocolError("MCP tool content must be an array")
     sources = source_union([policy.source_class], collect_sources(_source_texts(result)))
     blocks = [{"type": "text", "text": source_marker(sources)}, *content]
     if not content and "structuredContent" in result:

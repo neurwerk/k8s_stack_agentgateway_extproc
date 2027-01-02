@@ -736,6 +736,8 @@ async def _inspect_request(
                 text_enabled=handler.text_pii_enabled,
                 inspection_only=len(protected),
             )
+        elif isinstance(request, EngineMcpRequest) and reply.decision != "block":
+            validate_current_scan(request, reply, text_enabled=True)
         validate_request_mutation(request, reply)
         if handler.restore_placeholders:
             validate_reversal(request, reply)

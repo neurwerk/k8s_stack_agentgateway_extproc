@@ -1814,6 +1814,7 @@ async def test_mcp_text_call_analyzes_once_per_request_with_distinct_session_key
             "_meta": {"progressToken": "safe"},
         },
     }
+    engine_reply["analysis"]["text_leaf_count"] = 2
     engine_reply["entity_counts"] = {"PERSON": 2}
     engine_reply["report"]["rows"][0].update(
         {"detected_count": 2, "transformed_count": 2, "unique_transformed_count": 1}
@@ -1857,6 +1858,36 @@ async def test_mcp_text_call_analyzes_once_per_request_with_distinct_session_key
                 for item in response.request_body.response.header_mutation.set_headers
             ] == ["content-length"]
     assert analyze.await_args_list[0].args[1] != analyze.await_args_list[1].args[1]
+
+
+@pytest.mark.parametrize("scanned", [1, 2])
+async def test_mcp_requires_inspection_of_unchanged_arguments(
+    engine_client, engine_reply, scanned
+) -> None:
+    policy = mcp_policy()
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "lookup", "arguments": {"query": "Jane Doe", "tags": ["recent"]}},
+    }
+    engine_reply["request"] = {
+        **request,
+        "params": {"name": "lookup", "arguments": {"query": REVERSIBLE_TOKEN, "tags": ["recent"]}},
+    }
+    engine_reply["analysis"]["text_leaf_count"] = scanned
+    engine_reply["notices"] = {"request": [], "response": []}
+    handler = StreamHandler(engine_client)
+    await handler.handle(header_request(mcp_headers(), policy=policy))
+    body = body_request(json.dumps(request).encode(), policy=policy)
+    if scanned == 1:
+        with pytest.raises(InvalidEngineReplyError):
+            await handler.handle(body)
+        assert not handler.reversal_map
+        return
+    reply = await handler.handle(body)
+    assert reply is not None
+    assert json.loads(reply.request_body.response.body_mutation.body) == engine_reply["request"]
 
 
 @pytest.mark.parametrize("rpc_id", [0, "call-1"])
@@ -1937,6 +1968,44 @@ async def test_mcp_engine_reroute_reply_is_invalid(engine_client, engine_reply) 
     await handler.handle(header_request(mcp_headers(), policy=policy))
     with pytest.raises(InvalidEngineReplyError):
         await handler.handle(body_request(json.dumps(original).encode(), policy=policy))
+
+
+@pytest.mark.parametrize(
+    "result,streaming,pii_enabled",
+    [
+        (None, False, True),
+        ("unexpected", True, False),
+        ([], False, False),
+        (42, True, True),
+        ({"content": [None]}, False, True),
+        ({"content": [{"text": "missing type"}]}, False, True),
+        ({"content": [{"type": "text", "text": 1}]}, False, True),
+        ({"structuredContent": []}, False, True),
+        ({"isError": "false"}, False, True),
+        ({"resultType": "complete", "content": [{"type": "text", "text": 1}]}, False, True),
+        ({"resultType": "complete", "content": [], "isError": "false"}, False, True),
+    ],
+)
+async def test_mcp_invalid_tool_result_emits_no_bytes(
+    engine_client, result, streaming, pii_enabled
+) -> None:
+    policy = mcp_policy(pii_enabled=pii_enabled)
+    handler = StreamHandler(engine_client)
+    modern = isinstance(result, dict) and "resultType" in result
+    headers = modern_headers() if modern else mcp_headers()
+    await handler.handle(header_request(headers, policy=policy))
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search"}}
+    if modern:
+        call = modern_request(name="search")
+    await handler.handle(body_request(json.dumps(call).encode(), policy=policy))
+    media = "text/event-stream" if streaming else "application/json"
+    await handler.handle(response_headers(media, policy=policy))
+    reply = json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode()
+    if streaming:
+        reply = b"data: " + reply + b"\n\n"
+    with pytest.raises(McpProtocolError):
+        await handler.handle(response_body(reply, policy=policy))
+    assert handler.response_emitted_bytes == 0
 
 
 @pytest.mark.parametrize("outcome", ["success", "tool-error", "rpc-error"])
