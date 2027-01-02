@@ -52,9 +52,9 @@ async def _run(settings: Settings) -> None:
         preferences = NoticePreferencesClient(settings.notice_preferences)
         clients.push_async_callback(preferences.close)
         server = create_grpc_server(settings, client, docling, preferences)
+        configure_events()
         listener = None
         if settings.websocket.enabled:
-            configure_events()
             listener = WebSocketListener(settings, client, docling, preferences)
             clients.push_async_callback(listener.close)
             await listener.start()

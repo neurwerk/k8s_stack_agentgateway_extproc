@@ -30,6 +30,7 @@ from agentgateway_extproc.lib.native_admission import (
     NativeRequestError,
 )
 from agentgateway_extproc.lib.notice.preferences import NoticePreferencesClient
+from agentgateway_extproc.lib.operation_events import grant_denial
 from agentgateway_extproc.lib.pipeline.diagnostics import (
     exception_diagnostic,
     exception_summary,
@@ -41,7 +42,7 @@ from agentgateway_extproc.lib.pipeline.request import immediate_response
 from agentgateway_extproc.lib.pipeline.stream_handler import StreamHandler, request_headers_response
 from agentgateway_extproc.lib.rejections import annotate_rejection, log_limit_rejection
 from agentgateway_extproc.metrics import active_streams, errors_total, response_failures_total
-from agentgateway_extproc.models.admission import COPILOT_SUBSCRIPTION
+from agentgateway_extproc.models.admission import COPILOT_SUBSCRIPTION, MissingGrantError
 from agentgateway_extproc.models.exceptions import (
     ContextForgeAccountRequiredError,
     EnginePolicyError,
@@ -560,6 +561,8 @@ def _failure_response(
 ) -> ext_proc_pb2.ProcessingResponse:
     """Record only bounded response failure context and fail the stream closed."""
     _record_failure(phase, exc, handler, input_data=input_data)
+    if isinstance(exc, MissingGrantError):
+        grant_denial(handler, exc, "http")
     if isinstance(exc, GatewayPolicyError):
         return immediate_response(
             exc.status_code,

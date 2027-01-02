@@ -210,6 +210,15 @@ class McpRequestContext(AdmissionContext):
     usage_completeness: Literal["unknown"] = "unknown"
 
 
+class MissingGrantError(GatewayPolicyError):
+    """Distinguish a missing invocation grant from other policy denials."""
+
+    def __init__(self, destination_id: str) -> None:
+        """Retain the catalog destination, never the uninspected request alias."""
+        super().__init__("permission_denied")
+        self.destination_id = destination_id
+
+
 class AdmissionEnvelope(AdmissionModel):
     """Lock a single upstream binding and its body-selectable model catalog."""
 
@@ -318,7 +327,7 @@ class AdmissionEnvelope(AdmissionModel):
         if context.provider_credential_source == "global":
             required.add(f"provider:{context.provider_id}:global-use")
         if not required <= set(context.permissions):
-            raise GatewayPolicyError("permission_denied")
+            raise MissingGrantError(model)
         return RequestContext(
             **context.model_dump(),
             destination_id=model,
@@ -374,7 +383,7 @@ class AdmissionEnvelope(AdmissionModel):
         ):
             raise GatewayPolicyError("unsupported_feature")
         if not {"llm:invoke", f"mcp:{policy.destination_id}:invoke"} <= set(context.permissions):
-            raise GatewayPolicyError("permission_denied")
+            raise MissingGrantError(policy.destination_id)
         return McpRequestContext(
             **context.model_dump(),
             destination_id=policy.destination_id,
